@@ -49,8 +49,34 @@ def decrypt_body(body: dict, encrypt_key: str) -> dict:
     return json.loads(feishu_decrypt(str(body["encrypt"]), encrypt_key))
 
 
-def parse_event(body: dict) -> InboundMessage | None:
-    """解析 im.message.receive_v1 文本消息；其他事件返回 None。"""
+def _parent_sender_id(message: dict, event: dict) -> str:
+    """从事件里尽力提取被回复消息的作者 ID（飞书标准事件通常不含此字段）。"""
+    for source in (message, event):
+        for key in ("parent_sender_id", "parent_sender"):
+            value = source.get(key)
+            if isinstance(value, dict):
+                nested = value.get("sender_id") or value
+                if isinstance(nested, dict):
+                    found = nested.get("open_id") or nested.get("user_id") or ""
+                    if found:
+                        return str(found)
+            elif value:
+                return str(value)
+    return ""
+
+
+def parse_event(
+    body: dict,
+    *,
+    bot_open_id: str = "",
+    bot_message_ids: set[str] | frozenset[str] | None = None,
+) -> InboundMessage | None:
+    """解析 im.message.receive_v1 文本消息；其他事件返回 None。
+
+    is_reply_to_bot 只在能确认父消息是 bot 发的时才为 True：父消息 ID 在
+    bot 已发送消息集合里，或事件携带的父消息作者 ID 与 bot_open_id 一致。
+    仅有 parent_id（回复群里任何人）不算回复 bot，避免 mention 模式误触发。
+    """
     header = body.get("header") or {}
     if header.get("event_type") != "im.message.receive_v1":
         return None
@@ -72,6 +98,12 @@ def parse_event(body: dict) -> InboundMessage | None:
         for m in (message.get("mentions") or [])
     ]
     is_group = message.get("chat_type") == "group"
+    parent_id = str(message.get("parent_id", "") or "")
+    parent_sender = _parent_sender_id(message, event)
+    is_reply_to_bot = bool(parent_id) and (
+        parent_id in (bot_message_ids or set())
+        or (bool(bot_open_id) and parent_sender == bot_open_id)
+    )
     return InboundMessage(
         channel="feishu",
         user_id=str(open_id),
@@ -82,12 +114,12 @@ def parse_event(body: dict) -> InboundMessage | None:
             "receive_id_type": "chat_id" if is_group else "open_id",
             "chat_id": message.get("chat_id", ""),
             "message_id": message.get("message_id", ""),
+            "parent_id": parent_id,
         },
         raw=body,
         group_id=str(message.get("chat_id", "")) if is_group else "",
         mentions=[m for m in mentions if m],
-        # 飞书事件不含被回复消息作者，parent_id 存在时近似视为回复 bot（群里回复链通常指向 bot）
-        is_reply_to_bot=bool(message.get("parent_id")),
+        is_reply_to_bot=is_reply_to_bot,
         sender_id=str(open_id),
     )
 
@@ -117,6 +149,9 @@ class FeishuClient:
         self.timeout = timeout
         self._token = ""
         self._token_expires = 0.0
+        # bot 自己发出过的消息 ID（有界）：用于确认群里回复的是 bot 的消息，
+        # 而不是把回复任何人的消息都当作回复 bot。进程重启后清空（宁可漏判不误判）。
+        self.sent_message_ids: dict[str, None] = {}
 
     @property
     def configured(self) -> bool:
@@ -154,3 +189,8 @@ class FeishuClient:
             data = resp.json()
             if data.get("code") != 0:
                 raise RuntimeError(f"飞书消息发送失败: {data.get('msg')}")
+            message_id = str((data.get("data") or {}).get("message_id", "") or "")
+            if message_id:
+                self.sent_message_ids[message_id] = None
+                while len(self.sent_message_ids) > 500:
+                    self.sent_message_ids.pop(next(iter(self.sent_message_ids)))

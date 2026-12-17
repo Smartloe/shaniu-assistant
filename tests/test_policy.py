@@ -260,3 +260,36 @@ def test_onebot_group_policy_pipeline(tmp_path):
     assert len(sent) == 2
     policy = client.get("/channels/qq/groups/555/policy").json()
     assert policy["mode"] == "silent"
+
+
+def test_group_reply_counted_only_after_successful_delivery(tmp_path):
+    """渠道发送失败不消耗每小时上限；发送成功后才计数。"""
+    import time
+
+    state = {"failures": 1}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if state["failures"] > 0:
+            state["failures"] -= 1
+            return httpx.Response(500, json={"status": "failed"})
+        return httpx.Response(200, json={"status": "ok"})
+
+    client, _store = make_client(tmp_path, handler, onebot_api_base="http://127.0.0.1:3000")
+    policy_store = client.app.state.policy_engine.store
+
+    def group_msg():
+        return {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 555,
+            "user_id": 888,
+            "self_id": 10001,
+            "message": "[CQ:at,qq=10001] 你好",
+            "sender": {"nickname": "小明"},
+        }
+
+    client.post("/channels/qq/onebot", json=group_msg())
+    assert policy_store.replies_last_hour("qq", "555", time.time()) == 0
+
+    client.post("/channels/qq/onebot", json=group_msg())
+    assert policy_store.replies_last_hour("qq", "555", time.time()) == 1

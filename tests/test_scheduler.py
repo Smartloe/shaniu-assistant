@@ -130,3 +130,36 @@ def test_reminder_endpoints_and_delivery(tmp_path):
     # 一次性提醒已失效
     assert client.get("/reminders").json()["total"] == 0
     assert client.delete(f"/reminders/{job_id}").status_code == 404
+
+
+def test_reminder_callback_failure_retries_with_backoff(tmp_path):
+    """投递回调抛错时不标记 fired：一次性提醒保留，退避后重试成功才失效。"""
+    store = JobStore(str(tmp_path / "j.db"))
+    calls = {"n": 0}
+
+    def flaky(job):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("sqlite transient error")
+
+    scheduler = Scheduler(store, on_fire=flaky, retry_base_seconds=60)
+    now = datetime(2026, 12, 17, 10, 0, tzinfo=TZ)
+    store.add("conv1", "喝水", now - timedelta(minutes=1))
+
+    # 第一次回调失败：未触发、未记事件、提醒仍 active
+    assert run(scheduler.tick(now)) == []
+    assert store.events() == []
+    jobs = store.list()
+    assert len(jobs) == 1 and jobs[0]["failures"] == 1
+
+    # 退避期内不重试（避免高频打转）
+    assert run(scheduler.tick(now + timedelta(seconds=30))) == []
+    assert calls["n"] == 1
+
+    # 退避到期后重试成功：触发、记事件、一次性提醒失效
+    fired = run(scheduler.tick(now + timedelta(seconds=61)))
+    assert [j["text"] for j in fired] == ["喝水"]
+    assert calls["n"] == 2
+    assert store.events()[0]["text"] == "喝水"
+    assert store.list() == []
+    store.close()

@@ -25,7 +25,30 @@ TELEGRAM_API = "https://api.telegram.org"
 # ---------------------------------------------------------------- 纯函数（可单测）
 
 
-def parse_update(update: dict, bot_username: str = "") -> dict | None:
+def utf16_slice(text: str, offset: int, length: int) -> str:
+    """按 Telegram entity 的 UTF-16 code unit 偏移切文本。
+
+    Telegram 的 offset/length 以 UTF-16 code units 计，Python 切片以
+    Unicode code points 计；艾特前有 emoji 等非 BMP 字符时直接切片会错位。
+    """
+    if offset < 0 or length <= 0:
+        return ""
+    encoded = text.encode("utf-16-le", errors="surrogatepass")
+    chunk = encoded[offset * 2 : (offset + length) * 2]
+    return chunk.decode("utf-16-le", errors="replace")
+
+
+def bot_id_from_token(token: str) -> int | None:
+    """Telegram bot token 形如 ``<bot_user_id>:<secret>``，前缀即 bot 的 user id。"""
+    head, sep, _ = (token or "").partition(":")
+    if sep and head.isdigit():
+        return int(head)
+    return None
+
+
+def parse_update(
+    update: dict, bot_username: str = "", bot_user_id: int | None = None
+) -> dict | None:
     """从 Telegram update 中提取文本消息；非文本消息返回 None。
 
     群聊额外提取 group_id / 是否 @ 机器人 / 是否回复机器人，
@@ -48,11 +71,13 @@ def parse_update(update: dict, bot_username: str = "") -> dict | None:
         if entity.get("type") == "mention" and bot_username:
             start = int(entity.get("offset", 0))
             length = int(entity.get("length", 0))
-            if text[start : start + length].lower() == f"@{bot_username.lower()}":
+            if utf16_slice(text, start, length).lower() == f"@{bot_username.lower()}":
                 mentions.append("telegram-bot")
-        elif entity.get("type") == "text_mention":
+        elif entity.get("type") == "text_mention" and bot_user_id is not None:
+            # 只认艾特本 bot 的 text_mention；艾特其他 bot 不算。
+            # 拿不到本 bot id 时不标记（宁可漏判走 username 艾特，也不误判）。
             user = entity.get("user") or {}
-            if user.get("is_bot"):
+            if user.get("id") == bot_user_id:
                 mentions.append("telegram-bot")
     reply_to = message.get("reply_to_message") or {}
     reply_from = reply_to.get("from") or {}
@@ -64,7 +89,8 @@ def parse_update(update: dict, bot_username: str = "") -> dict | None:
         "is_group": is_group,
         "group_id": str(chat_id) if is_group else "",
         "mentions": mentions,
-        "is_reply_to_bot": bool(reply_from.get("is_bot")),
+        # 只认回复本 bot 消息；回复其他 bot 不算，本 bot id 未知时不标记
+        "is_reply_to_bot": bot_user_id is not None and reply_from.get("id") == bot_user_id,
     }
 
 
@@ -84,11 +110,14 @@ class TelegramBot:
         service_api_key: str = "",
         transport: httpx.AsyncBaseTransport | None = None,
         bot_username: str = "",
+        bot_user_id: int | None = None,
     ) -> None:
         self.token = token
         self.api_base = api_base.rstrip("/")
         self.service_api_key = service_api_key
         self.bot_username = bot_username
+        # 未显式配置时从 token 前缀推导本 bot 的 user id
+        self.bot_user_id = bot_user_id if bot_user_id is not None else bot_id_from_token(token)
         self.transport = transport
         self._offset = 0
         self._failures: dict[int, int] = {}
@@ -109,10 +138,26 @@ class TelegramBot:
                 "group_id": parsed.get("group_id") or None,
                 "mentions": parsed.get("mentions") or [],
                 "is_reply_to_bot": bool(parsed.get("is_reply_to_bot")),
+                # 群回复计数推迟到 sendMessage 成功后回执，发送失败不消耗上限
+                "defer_reply_record": bool(parsed.get("is_group")),
             },
         )
         resp.raise_for_status()
         return resp.json().get("response", "")
+
+    async def report_delivered(self, client: httpx.AsyncClient, parsed: dict) -> None:
+        """群回复发送成功后回执服务端计数；回执失败只记日志，不触发重发。"""
+        if not parsed.get("is_group"):
+            return
+        try:
+            resp = await client.post(
+                f"{self.api_base}/webhook/telegram/delivered",
+                headers=self._headers(),
+                json={"group_id": parsed.get("group_id") or ""},
+            )
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            logger.warning("群回复送达回执失败（不影响已发送回复）: %s", exc)
 
     async def send_reply(self, client: httpx.AsyncClient, chat_id: int, text: str) -> None:
         resp = await client.post(
@@ -122,7 +167,7 @@ class TelegramBot:
         resp.raise_for_status()
 
     async def handle_update(self, client: httpx.AsyncClient, update: dict) -> bool:
-        parsed = parse_update(update, self.bot_username)
+        parsed = parse_update(update, self.bot_username, self.bot_user_id)
         if parsed is None:
             return False
         try:
@@ -133,6 +178,7 @@ class TelegramBot:
         if not reply:
             return True  # 群聊策略决定不回应（未被 @ / 静默 / 冷却中）
         await self.send_reply(client, parsed["chat_id"], reply)
+        await self.report_delivered(client, parsed)
         return True
 
     async def poll_once(self, client: httpx.AsyncClient) -> int:
@@ -184,6 +230,9 @@ def main() -> None:
         api_base=os.environ.get("SHANIU_API_BASE", "http://localhost:8000"),
         service_api_key=os.environ.get("SERVICE_API_KEY", ""),
         bot_username=os.environ.get("TELEGRAM_BOT_USERNAME", "").lstrip("@"),
+        bot_user_id=int(os.environ["TELEGRAM_BOT_ID"])
+        if os.environ.get("TELEGRAM_BOT_ID", "").isdigit()
+        else None,
     )
     asyncio.run(bot.run())
 
