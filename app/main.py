@@ -6,7 +6,7 @@ import base64
 import hmac
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -372,19 +372,23 @@ def create_app(
         facts_recall_allowed: bool = True,
         global_context: str = "",
         is_group: bool = False,
+        reply_transform: Callable[[str], str] | None = None,
     ) -> tuple[str, ChatResult | None]:
         """共用聊天管线：说明书指令拦截 → 大模型（可带工具）→ 能量结算 → 落库。
 
         返回 (回复文本, 模型结果)；说明书固定回复时模型结果为 None。
+        reply_transform 在落库前对回复做信道规范化（如 IM 群聊截断），
+        保证历史里存的与实际发出的一致（Codex PR #3 P2）。
         """
         was_awaiting_password = state.awaiting_password
         canned = persona.handle_command(state, user_text)
         if canned is not None:
             # 开机密码尝试不落库原文，避免密码随会话历史发给模型服务商
             stored_text = "（开机密码已隐藏）" if was_awaiting_password else user_text
+            reply = reply_transform(canned) if reply_transform else canned
             store.append(conv_id, "user", stored_text)
-            store.append(conv_id, "assistant", canned)
-            return canned, None
+            store.append(conv_id, "assistant", reply)
+            return reply, None
         # 非等待认证时误发开机密码原文：同样打码后再进模型与历史
         model_text = "（开机密码已隐藏）" if persona.is_boot_password(user_text) else user_text
         result = await llm.chat(
@@ -408,6 +412,8 @@ def create_app(
         )
         alert = persona.consume_energy(state)
         reply = result.content + (f"\n\n{alert}" if alert else "")
+        if reply_transform:
+            reply = reply_transform(reply)
         store.append(conv_id, "user", model_text)
         store.append(conv_id, "assistant", reply)
         return reply, result
@@ -421,6 +427,7 @@ def create_app(
         result_sink: dict | None = None,
         global_context: str = "",
         is_group: bool = False,
+        reply_transform: Callable[[str], str] | None = None,
     ) -> str:
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
@@ -434,6 +441,7 @@ def create_app(
                 facts_recall_allowed=facts_recall_allowed,
                 global_context=global_context,
                 is_group=is_group,
+                reply_transform=reply_transform,
             )
             if result_sink is not None:
                 result_sink["result"] = _result
@@ -462,6 +470,7 @@ def create_app(
         facts_recall_allowed: bool = True,
         result_sink: dict | None = None,
         is_group: bool = False,
+        reply_transform: Callable[[str], str] | None = None,
     ) -> str:
         """Super-agent 入站：事件入总线 → Router 分派（直回/Worker/Thread 直通）。
 
@@ -477,12 +486,15 @@ def create_app(
                 facts_recall_allowed=facts_recall_allowed,
                 result_sink=result_sink,
                 is_group=is_group,
+                reply_transform=reply_transform,
             )
         # 开机密码尝试不进入 Trigger 摘要/全局 digest，避免密码随摘要扩散；
-        # 但认证校验必须拿到原文，故经 dispatch_text 单独传给回调处理，
-        # Trigger 本身只承载打码文本（Codex PR #3 P2）。
-        is_password = persona.is_boot_password(text)
-        trigger_text = "（开机密码已隐藏）" if is_password else text
+        # 等待认证期间的任何输入（包括输错的尝试）都按敏感内容打码，
+        # 否则错输内容会经 digest 注入后续模型请求（Codex PR #3 P2）。
+        # 认证校验必须拿到原文，故经 dispatch_text 单独传给回调处理，
+        # Trigger 本身只承载打码文本。
+        sensitive_input = session_of(conv_id).awaiting_password or persona.is_boot_password(text)
+        trigger_text = "（开机密码已隐藏）" if sensitive_input else text
         trigger = Trigger(
             source=source,
             kind="message",
@@ -504,6 +516,7 @@ def create_app(
                 result_sink=result_sink,
                 global_context=gctx,
                 is_group=is_group,
+                reply_transform=reply_transform,
             )
 
         async def _worker(_worker_session, t: str) -> str:
@@ -516,6 +529,7 @@ def create_app(
                 result_sink=result_sink,
                 global_context=gctx,
                 is_group=is_group,
+                reply_transform=reply_transform,
             )
 
         try:
@@ -525,7 +539,7 @@ def create_app(
                 principal=principal,
                 direct_fn=_direct,
                 worker_fn=_worker,
-                dispatch_text=text if is_password else None,
+                dispatch_text=text if sensitive_input else None,
             )
         except Exception as exc:
             logger.warning("Router 分派失败，回退直连管线: %s", exc)
@@ -649,6 +663,7 @@ def create_app(
                 policy_engine.mark_replied(event)
             return reply
         # 群聊：事实按发言者隔离存取，但不注入、不查询（回复对全群可见，防私聊事实外泄）
+        # 截断在落库前完成，历史与群里实际看到的一致（Codex PR #3 P2）
         reply = await _routed_chat(
             conv_id,
             inbound.text,
@@ -657,6 +672,12 @@ def create_app(
             inject_facts=False,
             facts_recall_allowed=False,
             is_group=True,
+            reply_transform=lambda r: format_reply(
+                r,
+                channel=inbound.channel,
+                is_group=True,
+                im_group_max_chars=settings.im_group_reply_max_chars,
+            ),
         )
         reply = format_reply(
             reply,
@@ -742,7 +763,12 @@ def create_app(
             Trigger(
                 source="web",
                 kind="message",
-                text="（开机密码已隐藏）" if persona.is_boot_password(req.message) else req.message,
+                # 等待认证期间的任何输入（含输错尝试）都不进事件总线原文
+                text=(
+                    "（开机密码已隐藏）"
+                    if state.awaiting_password or persona.is_boot_password(req.message)
+                    else req.message
+                ),
                 thread_id=conv_id,
                 meta={"explicit_request": True},
             )

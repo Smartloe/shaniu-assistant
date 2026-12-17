@@ -757,3 +757,77 @@ def test_group_async_result_not_pushed_private_is(tmp_path):
     assert all(conv != "feishu:oc_group123" for conv, _t in delivered)
     # 私聊正常推送
     assert any(conv == "feishu:ou_user456" and "后台答案" in t for conv, t in delivered)
+
+
+def test_wrong_password_attempt_while_awaiting_is_redacted_everywhere(tmp_path):
+    password = "pw-test-9527"
+    wrong_attempt = "wrong-attempt-31337"
+    settings = Settings(
+        openai_api_key="sk-test",
+        boot_password=password,
+        db_path=str(tmp_path / "api.db"),
+        _env_file=None,
+    )
+    store = ConversationStore(settings.db_path)
+    llm = RecordingLLM()
+    client = TestClient(create_app(settings, llm, store))
+
+    r1 = client.post("/webhook/qq", json={"message": "开机", "user_id": "u1"})
+    assert r1.status_code == 200 and "请输入开机密码" in r1.json()["response"]
+    # 等待认证时输错：尝试内容按敏感内容处理，不得进历史/总线/digest
+    r2 = client.post("/webhook/qq", json={"message": wrong_attempt, "user_id": "u1"})
+    assert r2.status_code == 200 and "密码错误" in r2.json()["response"]
+
+    history = store.history("qq:u1")
+    assert all(wrong_attempt not in m["content"] for m in history)
+    assert any("开机密码已隐藏" in m["content"] for m in history)
+    router = client.app.state.router
+    assert all(wrong_attempt not in line for _p, line in router.global_digest)
+    assert all(wrong_attempt not in t.text for t in client.app.state.event_bus.recent(20))
+
+    # 之后重新开机并输对，仍能认证成功（认证校验用原文）
+    client.post("/webhook/qq", json={"message": "开机", "user_id": "u1"})
+    r3 = client.post("/webhook/qq", json={"message": password, "user_id": "u1"})
+    assert r3.status_code == 200 and "认证成功" in r3.json()["response"]
+
+    # 认证后正常对话：错输尝试与正确密码都不进模型上下文（含全局近况注入）
+    r4 = client.post("/webhook/qq", json={"message": "你好傻妞", "user_id": "u1"})
+    assert r4.status_code == 200
+    assert llm.calls
+    assert all(wrong_attempt not in str(m) for call in llm.calls for m in call)
+    assert all(password not in str(m) for call in llm.calls for m in call)
+
+
+def test_group_truncated_reply_persisted_as_sent(tmp_path):
+    tail_marker = "未见尾巴标记XYZ"
+    long_reply = "这是一段很长的群聊回复内容。" * 20 + tail_marker
+    settings = Settings(
+        openai_api_key="sk-test",
+        boot_password="",
+        db_path=str(tmp_path / "api.db"),
+        im_group_reply_max_chars=50,
+        _env_file=None,
+    )
+    store = ConversationStore(settings.db_path)
+    llm = RecordingLLM(content=long_reply)
+    client = TestClient(create_app(settings, llm, store))
+
+    r = client.post(
+        "/webhook/qq",
+        json={
+            "message": "傻妞，讲讲这个事情",
+            "user_id": "u1",
+            "is_group": True,
+            "group_id": "g-trunc",
+            "mentions": ["qq-bot"],
+        },
+    )
+    assert r.status_code == 200
+    sent = r.json()["response"]
+    assert sent and len(sent) < len(long_reply) and tail_marker not in sent
+
+    # 落库历史与群里实际发出的一致，未见尾巴不进后续上下文
+    history = store.history("qq:g-trunc")
+    assistant_msgs = [m["content"] for m in history if m["role"] == "assistant"]
+    assert assistant_msgs and assistant_msgs[-1] == sent
+    assert all(tail_marker not in m["content"] for m in history)
