@@ -363,3 +363,67 @@ def test_poll_once_cursor_not_advanced_on_send_failure(tmp_path):
     result, handled = run(service.poll_once())
     assert (result, handled) == ("ok", 1)
     assert store.credentials.get_updates_buf == "buf-next"  # 重试成功后才推进
+
+
+def test_poll_once_retry_is_idempotent_after_send_failure(tmp_path):
+    """发送失败重试整批时不重跑聊天管线（副作用只执行一次），已送达的不重发。"""
+    batch = {
+        "ret": 0,
+        "get_updates_buf": "buf-next",
+        "msgs": [
+            {
+                "message_type": 1,
+                "message_id": "m1",
+                "from_user_id": "u1",
+                "context_token": "ctx-1",
+                "item_list": [{"type": 1, "text_item": {"text": "提醒我喝水"}}],
+            },
+            {
+                "message_type": 1,
+                "message_id": "m2",
+                "from_user_id": "u1",
+                "context_token": "ctx-2",
+                "item_list": [{"type": 1, "text_item": {"text": "你好"}}],
+            },
+        ],
+    }
+    server = FakeILinkServer(updates=[dict(batch), dict(batch)])
+    orig_handler = server.handler
+    state = {"send_failures": 1, "sends": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sendmessage"):
+            state["sends"] += 1
+            # 第一条发送成功，第二条第一次发送失败
+            if state["sends"] == 2 and state["send_failures"] > 0:
+                state["send_failures"] -= 1
+                return httpx.Response(500, json={"ret": -1})
+        return orig_handler(request)
+
+    store = CredentialStore(str(tmp_path / "ilink.json"))
+    client = ILinkClient(store, transport=httpx.MockTransport(handler))
+    chat_calls: list[str] = []
+
+    async def chat(inbound):
+        chat_calls.append(inbound.text)
+        return f"回复：{inbound.text}"
+
+    service = ILinkService(client, chat)
+    store.credentials.bot_token = "bot-token-xyz"
+    store.credentials.get_updates_buf = "buf-old"
+    store.save()
+
+    result, handled = run(service.poll_once())
+    assert result == "ok" and handled == 1
+    assert store.credentials.get_updates_buf == "buf-old"
+    assert chat_calls == ["提醒我喝水", "你好"]
+
+    result, handled = run(service.poll_once())
+    assert (result, handled) == ("ok", 2)
+    assert store.credentials.get_updates_buf == "buf-next"
+    # 重试没有重跑管线（提醒类副作用不会重复），也没有重发第一条回复
+    assert chat_calls == ["提醒我喝水", "你好"]
+    sent_texts = [
+        m["msg"]["item_list"][0]["text_item"]["text"] for m in server.sent_messages
+    ]
+    assert sent_texts == ["回复：提醒我喝水", "回复：你好"]

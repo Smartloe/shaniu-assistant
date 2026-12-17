@@ -503,3 +503,40 @@ def test_unconfigured_channels_return_503(tmp_path):
     assert client.post("/channels/dingtalk/outgoing", json={}).status_code == 503
     health = client.get("/health").json()
     assert health["channels"]["feishu"] is False
+
+
+def test_feishu_reply_to_bot_requires_known_bot_parent():
+    """parent_id 只说明回复了某条消息；确认父消息是 bot 发的才算回复 bot。"""
+
+    def body(parent_id="om_parent", **message_extra):
+        return {
+            "schema": "2.0",
+            "header": {"event_type": "im.message.receive_v1", "token": "vt"},
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_123"}},
+                "message": {
+                    "message_type": "text",
+                    "chat_type": "group",
+                    "chat_id": "oc_1",
+                    "message_id": "om_1",
+                    "parent_id": parent_id,
+                    "content": json.dumps({"text": "好的"}),
+                    **message_extra,
+                },
+            },
+        }
+
+    # 回复群里任何人（父消息未知）→ 不算回复 bot
+    assert feishu_ch.parse_event(body()).is_reply_to_bot is False
+    # 父消息是 bot 发出过的 → 算回复 bot
+    known = feishu_ch.parse_event(body(), bot_message_ids={"om_parent"})
+    assert known.is_reply_to_bot is True
+    # 事件携带父消息作者且与 bot 一致 → 算；是别人 → 不算
+    by_sender = feishu_ch.parse_event(
+        body(parent_sender_id={"open_id": "ou_bot"}), bot_open_id="ou_bot"
+    )
+    assert by_sender.is_reply_to_bot is True
+    by_other = feishu_ch.parse_event(
+        body(parent_sender_id={"open_id": "ou_other"}), bot_open_id="ou_bot"
+    )
+    assert by_other.is_reply_to_bot is False

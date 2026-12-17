@@ -110,6 +110,15 @@ class WebhookRequest(BaseModel):
         default_factory=list, description="被 @ 的对象标识（Telegram 机器人被 @ 时传 telegram-bot）"
     )
     is_reply_to_bot: bool = Field(False, description="是否回复机器人消息")
+    defer_reply_record: bool = Field(
+        False,
+        description="群回复计数推迟到调用方发送成功后回执"
+        "（POST /webhook/{channel}/delivered），发送失败不消耗每小时上限",
+    )
+
+
+class DeliveredRequest(BaseModel):
+    group_id: str = Field(..., description="已成功送达群回复的群聊 ID")
 
 
 class BootRequest(BaseModel):
@@ -374,10 +383,17 @@ def create_app(
         llm_judge=_llm_judge if settings.proactive_llm_judge else None,
     )
 
-    async def _channel_message(inbound) -> str | None:
+    def _record_group_reply(inbound) -> None:
+        """群回复成功送达后才计数（冷却/每小时上限），发送失败不消耗额度。"""
+        if inbound.is_group:
+            policy_engine.mark_replied(inbound.group_event())
+
+    async def _channel_message(inbound, *, defer_reply_record: bool = False) -> str | None:
         """渠道消息统一入口：群聊先过策略（指令拦截→触发判断），私聊直接聊天。
 
         返回回复文本；返回 None 表示不回应（群消息已写入会话历史供上下文参考）。
+        defer_reply_record=True 时不在生成回复时计数，调用方须在渠道发送
+        成功后调用 _record_group_reply（或回执端点），失败则不计数。
         """
         if not inbound.is_group:
             return await _channel_chat(inbound.channel, inbound.user_id, inbound.text)
@@ -390,7 +406,8 @@ def create_app(
         if confirmation is not None:
             store.append(conv_id, "user", f"[{sender_label}] {inbound.text}")
             store.append(conv_id, "assistant", confirmation)
-            policy_engine.mark_replied(event)
+            if not defer_reply_record:
+                policy_engine.mark_replied(event)
             return confirmation
 
         respond, reason = await policy_engine.decide(event)
@@ -406,7 +423,8 @@ def create_app(
             inject_facts=False,
             facts_recall_allowed=False,
         )
-        policy_engine.mark_replied(event)
+        if not defer_reply_record:
+            policy_engine.mark_replied(event)
         return reply
 
     # 微信官方 iLink 服务（扫码登录后长轮询监控；已有凭证时启动自动恢复）
@@ -416,7 +434,12 @@ def create_app(
         channel_version=settings.wechat_ilink_channel_version,
         transport=channel_transport,
     )
-    ilink_service = ILinkService(ilink_client, chat_fn=_channel_message)
+    async def _ilink_chat(inbound):
+        return await _channel_message(inbound, defer_reply_record=True)
+
+    ilink_service = ILinkService(
+        ilink_client, chat_fn=_ilink_chat, on_reply_delivered=_record_group_reply
+    )
     ilink_holder["service"] = ilink_service
 
     @app.get("/health")
@@ -720,13 +743,16 @@ def create_app(
                 is_reply_to_bot=req.is_reply_to_bot,
                 sender_id=req.user_id or "",
             )
-            reply = await _channel_message(inbound)
+            reply = await _channel_message(
+                inbound, defer_reply_record=req.defer_reply_record
+            )
             state = session_of(inbound.conversation_id)
             return {
                 "channel": channel,
                 "conversation_id": inbound.conversation_id,
                 "response": reply or "",
                 "skipped": reply is None,
+                "reply_record_pending": bool(req.defer_reply_record and reply is not None),
                 "tools_used": [],
                 "energy": state.energy,
                 "mode": state.mode,
@@ -757,6 +783,15 @@ def create_app(
             "timestamp": datetime.now().isoformat(),
         }
 
+    @app.post("/webhook/{channel}/delivered", dependencies=[Depends(require_api_key)])
+    async def webhook_delivered(channel: str, req: DeliveredRequest) -> dict:
+        """通用 Webhook 群回复送达回执：发送成功后才计入冷却/每小时上限。"""
+        inbound = InboundMessage(
+            channel=channel, user_id="", text="", group_id=req.group_id
+        )
+        _record_group_reply(inbound)
+        return {"channel": channel, "group_id": req.group_id, "recorded": True}
+
     # ---------------------------------------------------------------- 飞书
 
     @app.post("/channels/feishu/events")
@@ -774,9 +809,13 @@ def create_app(
             return {"challenge": body.get("challenge", "")}
         if not feishu_ch.verify_token(body, feishu_client.verification_token):
             raise HTTPException(status_code=403, detail="飞书 Verification Token 不匹配")
-        inbound = feishu_ch.parse_event(body)
+        inbound = feishu_ch.parse_event(
+            body,
+            bot_open_id=settings.feishu_bot_open_id,
+            bot_message_ids=set(feishu_client.sent_message_ids),
+        )
         if inbound is not None:
-            reply = await _channel_message(inbound)
+            reply = await _channel_message(inbound, defer_reply_record=True)
             if reply is not None:
                 try:
                     await feishu_client.send_text(
@@ -784,6 +823,7 @@ def create_app(
                         reply,
                         receive_id_type=inbound.target["receive_id_type"],
                     )
+                    _record_group_reply(inbound)
                 except (httpx.HTTPError, RuntimeError) as exc:
                     logger.warning("飞书回复发送失败: %s", exc)
         return {"code": 0}
@@ -815,10 +855,11 @@ def create_app(
             raise HTTPException(status_code=403, detail="QQ 事件签名校验失败")
         inbound = qq_ch.parse_qq_event(body)
         if inbound is not None:
-            reply = await _channel_message(inbound)
+            reply = await _channel_message(inbound, defer_reply_record=True)
             if reply is not None:
                 try:
                     await qq_client.send_reply(inbound.target, reply)
+                    _record_group_reply(inbound)
                 except (httpx.HTTPError, RuntimeError, ValueError) as exc:
                     logger.warning("QQ 回复发送失败: %s", exc)
         return {"op": 12}
@@ -848,10 +889,11 @@ def create_app(
         body = await request.json()
         inbound = qq_ch.parse_onebot_event(body)
         if inbound is not None:
-            reply = await _channel_message(inbound)
+            reply = await _channel_message(inbound, defer_reply_record=True)
             if reply is not None:
                 try:
                     await onebot_client.send_reply(inbound.target, reply)
+                    _record_group_reply(inbound)
                 except httpx.HTTPError as exc:
                     logger.warning("OneBot 回复发送失败: %s", exc)
         return {"status": "ok"}
@@ -990,12 +1032,13 @@ def create_app(
         body = await request.json()
         inbound = dingtalk_ch.parse_outgoing(body)
         if inbound is not None:
-            reply = await _channel_message(inbound)
+            reply = await _channel_message(inbound, defer_reply_record=True)
             if reply is not None:
                 try:
                     await dingtalk_client.reply_via_session_webhook(
                         inbound.target["session_webhook"], reply
                     )
+                    _record_group_reply(inbound)
                 except (httpx.HTTPError, ValueError) as exc:
                     logger.warning("钉钉回复发送失败: %s", exc)
         return {"status": "ok"}

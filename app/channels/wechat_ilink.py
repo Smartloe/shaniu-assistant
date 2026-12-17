@@ -354,6 +354,7 @@ def is_session_paused(resp: dict) -> bool:
 # ---------------------------------------------------------------- 服务（登录状态机 + 监控循环）
 
 ChatFn = Callable[[InboundMessage], Awaitable[str | None]]
+DeliveredFn = Callable[[InboundMessage], None]
 
 
 @dataclass
@@ -374,11 +375,17 @@ class ILinkService:
         *,
         pause_seconds: float = SESSION_PAUSE_SECONDS,
         backoff_base: float = 1.0,
+        on_reply_delivered: DeliveredFn | None = None,
     ) -> None:
         self.client = client
         self.chat_fn = chat_fn
         self.pause_seconds = pause_seconds
         self.backoff_base = backoff_base
+        self.on_reply_delivered = on_reply_delivered
+        # 已处理消息的回复缓存（key -> [回复, 是否已送达]）：发送失败保留游标
+        # 重试整批时，只重发缓存回复、不重跑聊天管线，避免 set_reminder 等
+        # 副作用工具重复执行、对话记录重复写入。游标推进后清除该批条目。
+        self._reply_cache: dict[str, list] = {}
         self.login_state = LoginState(
             status="confirmed" if client.store.credentials.logged_in else "idle"
         )
@@ -512,21 +519,26 @@ class ILinkService:
         new_buf = str(resp.get("get_updates_buf") or "")
         handled = 0
         all_ok = True
-        for inbound in parse_updates(resp):
+        batch_keys: list[str] = []
+        for index, inbound in enumerate(parse_updates(resp)):
             ctx_token = inbound.target.get("context_token", "")
             if ctx_token:
                 creds.context_tokens[inbound.user_id] = ctx_token
-            if await self._handle_message(inbound):
+            batch_keys.append(self._message_key(inbound, index))
+            if await self._handle_message(inbound, index):
                 handled += 1
             else:
                 all_ok = False
         # 游标只在整批处理/发送成功后推进；失败则保留旧游标，下一轮重试，
         # 避免回复丢失。同一批连续失败 3 次则推进丢弃，防止毒消息卡死轮询。
+        # 游标推进（成功或丢弃）后清除该批回复缓存；保留重试时缓存使重跑幂等。
         if all_ok:
             self._cursor_failures = 0
             self._failed_buf = ""
             if new_buf:
                 creds.get_updates_buf = new_buf
+            for key in batch_keys:
+                self._reply_cache.pop(key, None)
         else:
             if new_buf == self._failed_buf:
                 self._cursor_failures += 1
@@ -539,22 +551,58 @@ class ILinkService:
                 self._failed_buf = ""
                 if new_buf:
                     creds.get_updates_buf = new_buf
+                for key in batch_keys:
+                    self._reply_cache.pop(key, None)
             else:
                 logger.warning("iLink 本批处理未完全成功，保留游标下轮重试")
         self.client.store.save()
         return "ok", handled
 
-    async def _handle_message(self, inbound: InboundMessage) -> bool:
-        """处理一条消息；返回 False 表示回复发送失败（游标不应推进，需重试）。"""
+    @staticmethod
+    def _message_key(inbound: InboundMessage, batch_index: int | None = None) -> str:
+        """幂等键：优先消息 ID；无 ID 时用发送者+上下文+文本+批内序号区分。"""
+        message_id = inbound.target.get("message_id")
+        if message_id:
+            return f"id:{message_id}"
+        parts = [
+            inbound.user_id,
+            inbound.group_id,
+            str(inbound.target.get("session_id", "")),
+            str(inbound.target.get("context_token", "")),
+            inbound.text,
+            "" if batch_index is None else str(batch_index),
+        ]
+        return "fallback:" + "\x1f".join(parts)
+
+    async def _handle_message(
+        self, inbound: InboundMessage, batch_index: int | None = None
+    ) -> bool:
+        """处理一条消息；返回 False 表示回复发送失败（游标不应推进，需重试）。
+
+        幂等：同一消息重试时复用已生成的回复只重发，不重跑聊天管线
+        （管线可能已执行 set_reminder 等副作用、已写入对话记录）；
+        已送达的直接跳过，避免整批重试时重复发送先成功的回复。
+        """
         creds = self.client.store.credentials
         ctx_token = creds.context_tokens.get(
             inbound.user_id, inbound.target.get("context_token", "")
         )
-        try:
-            reply = await self.chat_fn(inbound)
-        except Exception as exc:
-            logger.warning("iLink 聊天管线异常: %s", exc)
-            reply = "傻妞暂时联系不上主机，请稍后再试。"
+        key = self._message_key(inbound, batch_index)
+        cached = self._reply_cache.get(key)
+        if cached is not None:
+            reply, delivered = cached
+            if delivered:
+                return True
+        else:
+            try:
+                reply = await self.chat_fn(inbound)
+            except Exception as exc:
+                logger.warning("iLink 聊天管线异常: %s", exc)
+                reply = "傻妞暂时联系不上主机，请稍后再试。"
+            # 先缓存再发送：发送失败重试时不重跑管线
+            self._reply_cache[key] = [reply, reply is None]
+            while len(self._reply_cache) > 500:
+                self._reply_cache.pop(next(iter(self._reply_cache)))
         if reply is None:
             return True  # 群聊策略决定不回应（已记录上下文）
         await self.client.send_typing(inbound.user_id, ctx_token, status=1)
@@ -565,6 +613,11 @@ class ILinkService:
             logger.warning("iLink 回复发送失败: %s", exc)
             ok = False
         await self.client.send_typing(inbound.user_id, ctx_token, status=2)
+        if ok:
+            if key in self._reply_cache:
+                self._reply_cache[key][1] = True
+            if self.on_reply_delivered is not None:
+                self.on_reply_delivered(inbound)
         return ok
 
     async def _monitor_loop(self) -> None:

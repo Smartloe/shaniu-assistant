@@ -67,6 +67,14 @@ class JobStore:
                 );
                 """
             )
+            # 投递失败重试字段（旧库迁移）：failures 计数 + retry_after 退避到期时刻
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(jobs)")}
+            if "failures" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN failures INTEGER NOT NULL DEFAULT 0"
+                )
+            if "retry_after" not in columns:
+                self._conn.execute("ALTER TABLE jobs ADD COLUMN retry_after TEXT")
             self._conn.commit()
 
     def add(self, conversation_id: str, text: str, next_run: datetime, repeat: str = "none") -> int:
@@ -115,7 +123,12 @@ class JobStore:
         now_utc = _as_utc(now)
         with self._lock:
             rows = self._conn.execute("SELECT * FROM jobs WHERE active = 1").fetchall()
-        due = [dict(r) for r in rows if _parse_instant(r["next_run"]) <= now_utc]
+        due = [
+            dict(r)
+            for r in rows
+            if _parse_instant(r["next_run"]) <= now_utc
+            and not (r["retry_after"] and _parse_instant(r["retry_after"]) > now_utc)
+        ]
         return sorted(due, key=lambda r: _parse_instant(r["next_run"]))
 
     def mark_fired(self, job: dict, now: datetime) -> None:
@@ -130,10 +143,26 @@ class JobStore:
                 while nxt <= _as_utc(now):
                     nxt += timedelta(days=1)
                 self._conn.execute(
-                    "UPDATE jobs SET next_run = ? WHERE id = ?", (nxt.isoformat(), job["id"])
+                    "UPDATE jobs SET next_run = ?, failures = 0, retry_after = NULL"
+                    " WHERE id = ?",
+                    (nxt.isoformat(), job["id"]),
                 )
             else:
-                self._conn.execute("UPDATE jobs SET active = 0 WHERE id = ?", (job["id"],))
+                self._conn.execute(
+                    "UPDATE jobs SET active = 0, failures = 0, retry_after = NULL"
+                    " WHERE id = ?",
+                    (job["id"],),
+                )
+            self._conn.commit()
+
+    def mark_failed(self, job: dict, now: datetime, retry_delay_seconds: float) -> None:
+        """投递回调失败：保留到期状态（不失效、不记事件），退避后重试。"""
+        retry_after = _as_utc(now) + timedelta(seconds=max(0.0, retry_delay_seconds))
+        with self._lock:
+            self._conn.execute(
+                "UPDATE jobs SET failures = failures + 1, retry_after = ? WHERE id = ?",
+                (retry_after.isoformat(), job["id"]),
+            )
             self._conn.commit()
 
     def events(self, limit: int = 50) -> list[dict]:
@@ -156,14 +185,22 @@ class Scheduler:
         store: JobStore,
         on_fire: Callable[[dict], None] | None = None,
         poll_seconds: float = 20.0,
+        retry_base_seconds: float = 60.0,
+        retry_max_seconds: float = 3600.0,
     ) -> None:
         self.store = store
         self.on_fire = on_fire
         self.poll_seconds = poll_seconds
+        self.retry_base_seconds = retry_base_seconds
+        self.retry_max_seconds = retry_max_seconds
         self._task: asyncio.Task | None = None
 
     async def tick(self, now: datetime | None = None) -> list[dict]:
-        """执行一轮到期检查（测试可直接调用）。"""
+        """执行一轮到期检查（测试可直接调用）。
+
+        只有投递回调成功才标记 fired；回调抛错时保留到期状态并指数退避重试，
+        一次性提醒不会因偶发错误（如 SQLite 瞬时故障）被未送达就停用。
+        """
         now = now or now_local()
         fired = []
         for job in self.store.due_jobs(now):
@@ -171,7 +208,22 @@ class Scheduler:
                 if self.on_fire is not None:
                     self.on_fire(job)
             except Exception as exc:
-                logger.warning("提醒投递失败 job=%s: %s", job["id"], exc)
+                failures = int(job.get("failures") or 0)
+                # 指数封顶：failures 极大时 2**failures 会溢出成 inf/异常，
+                # 退避本就被 retry_max_seconds 截断，封顶不改变实际延迟。
+                delay = min(
+                    self.retry_base_seconds * (2 ** min(failures, 60)),
+                    self.retry_max_seconds,
+                )
+                logger.warning(
+                    "提醒投递失败 job=%s（第 %d 次，%.0f 秒后重试）: %s",
+                    job["id"],
+                    failures + 1,
+                    delay,
+                    exc,
+                )
+                self.store.mark_failed(job, now, delay)
+                continue
             self.store.mark_fired(job, now)
             fired.append(job)
         return fired
