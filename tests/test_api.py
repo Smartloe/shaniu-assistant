@@ -11,10 +11,22 @@ from app.settings import Settings
 class StubLLM:
     providers: ClassVar[list] = []
 
-    async def chat(self, messages, **_kwargs):
-        return ChatResult(content="希瑞哥哥，我在。", model="stub", provider="stub", tokens_used=7)
+    def __init__(self):
+        self.chat_kwargs: list[dict] = []
+        self.stream_calls = 0
+
+    async def chat(self, messages, **kwargs):
+        self.chat_kwargs.append(kwargs)
+        return ChatResult(
+            content="希瑞哥哥，我在。",
+            model="stub",
+            provider="stub",
+            tokens_used=7,
+            tools_used=["set_reminder"] if kwargs.get("tools") is not None else [],
+        )
 
     async def stream_chat(self, messages, **_kwargs):
+        self.stream_calls += 1
         yield "希瑞"
         yield "哥哥，我在。"
 
@@ -69,6 +81,38 @@ def test_stream_endpoint(tmp_path):
     client.post("/chat", json={"message": "pw123", "conversation_id": conv_id})
     r2 = client.post("/chat/stream", json={"message": "你好", "conversation_id": conv_id})
     assert "希瑞" in r2.text and '"done"' in r2.text
+
+
+def test_stream_with_tools_runs_tool_loop(tmp_path):
+    # use_tools=true（默认）时流式端点必须走工具循环，而不是纯文本流式
+    settings = Settings(
+        openai_api_key="test-key",
+        boot_password="pw123",
+        db_path=str(tmp_path / "api.db"),
+        _env_file=None,
+    )
+    stub = StubLLM()
+    app = create_app(settings, stub, ConversationStore(settings.db_path))
+    client = TestClient(app)
+    r1 = client.post("/chat", json={"message": "开机"})
+    conv_id = r1.json()["conversation_id"]
+    client.post("/chat", json={"message": "pw123", "conversation_id": conv_id})
+    stub.chat_kwargs.clear()
+    r = client.post(
+        "/chat/stream",
+        json={"message": "10分钟后提醒我喝水", "conversation_id": conv_id},
+    )
+    assert r.status_code == 200
+    assert stub.stream_calls == 0
+    assert stub.chat_kwargs and stub.chat_kwargs[-1].get("tools") is not None
+    assert "set_reminder" in r.text
+    # use_tools=false 时仍走纯文本流式
+    r2 = client.post(
+        "/chat/stream",
+        json={"message": "你好", "conversation_id": conv_id, "use_tools": False},
+    )
+    assert r2.status_code == 200
+    assert stub.stream_calls == 1
 
 
 def test_web_ui_sends_service_api_key():

@@ -9,6 +9,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
+def cdata(text: str) -> str:
+    """把文本安全地包进 CDATA 段。
+
+    文本中若含字面量 ``]]>`` 会提前闭合 CDATA 产生畸形 XML，
+    按标准做法拆成 ``]]]]><![CDATA[>``，解析端读回原文不变。
+    """
+    return f"<![CDATA[{text.replace(']]>', ']]]]><![CDATA[>')}]]>"
+
+
 @dataclass
 class InboundMessage:
     channel: str

@@ -1,6 +1,8 @@
 import base64
 import hashlib
 import json
+import time
+import xml.etree.ElementTree as ET
 from typing import ClassVar
 
 import httpx
@@ -314,6 +316,15 @@ def test_wechat_signature_and_xml():
     assert "<Content><![CDATA[我在]]></Content>" in reply
 
 
+def test_reply_xml_cdata_terminator_roundtrips():
+    # 回复内容含字面量 ]]> 时不能产生畸形 XML，解析读回须与原文一致
+    tricky = "引用分隔符 ]]> 和 ]]>]]> 结尾"
+    for builder in (wechat_ch.build_reply_xml, wecom_ch.build_reply_xml):
+        xml_text = builder("oUser", "gh_1", tricky, create_time=99)
+        root = ET.fromstring(xml_text)
+        assert root.findtext("Content") == tricky
+
+
 def test_wechat_callback_flow(tmp_path):
     client = make_client(tmp_path, None, wechat_token="tok")
     sig = _wechat_sig("tok", "123", "nonce1")
@@ -409,8 +420,20 @@ def test_wecom_robot_payload():
 
 def test_dingtalk_signature_and_parse():
     sign = dingtalk_ch.compute_sign("sec", "1700000000000")
-    assert dingtalk_ch.verify_signature("sec", "1700000000000", sign) is True
-    assert dingtalk_ch.verify_signature("sec", "1700000000000", "bad") is False
+    now_ms = 1700000000000
+    assert dingtalk_ch.verify_signature("sec", "1700000000000", sign, now_ms=now_ms) is True
+    assert dingtalk_ch.verify_signature("sec", "1700000000000", "bad", now_ms=now_ms) is False
+    # 过期时间戳即使签名正确也必须拒绝，防 timestamp/sign 重放伪造事件
+    stale_ms = now_ms + 3_600_001
+    assert dingtalk_ch.verify_signature("sec", "1700000000000", sign, now_ms=stale_ms) is False
+    assert dingtalk_ch.verify_signature("sec", "not-a-ts", sign, now_ms=now_ms) is False
+    # sessionWebhook 域名白名单：只允许钉钉官方域名
+    assert dingtalk_ch.is_valid_session_webhook(
+        "https://oapi.dingtalk.com/robot/sendBySession?session=x"
+    )
+    assert not dingtalk_ch.is_valid_session_webhook("https://example.com/hook")
+    assert not dingtalk_ch.is_valid_session_webhook("https://dingtalk.com.evil.com/hook")
+    assert not dingtalk_ch.is_valid_session_webhook("http://oapi.dingtalk.com/hook")
     url = dingtalk_ch.build_signed_url(
         "https://oapi.dingtalk.com/robot/send?access_token=x", "sec", 1700000000000
     )
@@ -421,7 +444,7 @@ def test_dingtalk_signature_and_parse():
             "msgtype": "text",
             "text": {"content": " 现在几点 "},
             "senderStaffId": "staff1",
-            "sessionWebhook": "https://example.com/hook",
+            "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=test",
             "conversationId": "cid1",
         }
     )
@@ -437,7 +460,7 @@ def test_dingtalk_outgoing_flow(tmp_path):
         return httpx.Response(200, json={"errcode": 0})
 
     client = make_client(tmp_path, handler, dingtalk_robot_secret="sec")
-    ts = "1700000000000"
+    ts = str(int(time.time() * 1000))
     sign = dingtalk_ch.compute_sign("sec", ts)
     r = client.post(
         "/channels/dingtalk/outgoing",
@@ -446,7 +469,7 @@ def test_dingtalk_outgoing_flow(tmp_path):
             "msgtype": "text",
             "text": {"content": "你好"},
             "senderStaffId": "staff1",
-            "sessionWebhook": "https://example.com/hook",
+            "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=test",
         },
     )
     assert r.status_code == 200
@@ -457,6 +480,14 @@ def test_dingtalk_outgoing_flow(tmp_path):
         json={"msgtype": "text", "text": {"content": "x"}},
     )
     assert bad.status_code == 403
+    # 签名正确但时间戳已过期（重放）同样拒绝
+    stale_ts = str(int(time.time() * 1000) - 3_600_001)
+    stale = client.post(
+        "/channels/dingtalk/outgoing",
+        headers={"timestamp": stale_ts, "sign": dingtalk_ch.compute_sign("sec", stale_ts)},
+        json={"msgtype": "text", "text": {"content": "x"}},
+    )
+    assert stale.status_code == 403
 
 
 # ---------------------------------------------------------------- 未配置 → 503

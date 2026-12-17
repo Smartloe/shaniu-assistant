@@ -12,7 +12,7 @@ import hashlib
 import hmac
 import logging
 import time
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 import httpx
 
@@ -33,8 +33,28 @@ def compute_sign(secret: str, timestamp: str) -> str:
     return base64.b64encode(digest).decode("utf-8")
 
 
-def verify_signature(secret: str, timestamp: str, sign: str) -> bool:
+def verify_signature(
+    secret: str,
+    timestamp: str,
+    sign: str,
+    *,
+    now_ms: int | None = None,
+    max_age_ms: int = 3_600_000,
+) -> bool:
+    """校验 Outgoing 回调签名，并拒绝过期时间戳防重放。
+
+    钉钉的签名只绑定 timestamp 本身、不绑定请求体，若不校验时间窗，
+    一对泄露的 timestamp/sign 可被无限期重放伪造事件。按钉钉文档
+    要求，timestamp 与服务器当前时间相差超过 1 小时即视为无效。
+    """
     if not secret or not timestamp or not sign:
+        return False
+    try:
+        ts_ms = int(timestamp)
+    except (TypeError, ValueError):
+        return False
+    current_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    if abs(current_ms - ts_ms) > max_age_ms:
         return False
     return hmac.compare_digest(compute_sign(secret, timestamp), sign)
 
@@ -80,6 +100,17 @@ def build_text_payload(text: str) -> dict:
     return {"msgtype": "text", "text": {"content": text}}
 
 
+def is_valid_session_webhook(url: str) -> bool:
+    """sessionWebhook 只允许钉钉官方域名，防止伪造回调把服务器当跳板
+    向任意地址发请求（签名不绑定请求体，窗口内重放时尤其重要）。"""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (host == "dingtalk.com" or host.endswith(".dingtalk.com"))
+
+
 # ---------------------------------------------------------------- 客户端
 
 
@@ -107,6 +138,8 @@ class DingTalkClient:
     async def reply_via_session_webhook(self, session_webhook: str, text: str) -> None:
         if not session_webhook:
             raise ValueError("sessionWebhook 为空")
+        if not is_valid_session_webhook(session_webhook):
+            raise ValueError("sessionWebhook 不是钉钉官方域名，已拒绝")
         async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
             resp = await client.post(session_webhook, json=build_text_payload(text))
             resp.raise_for_status()

@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 
 import httpx
 
-from app.channels import InboundMessage
+from app.channels import InboundMessage, cdata
 
 logger = logging.getLogger(__name__)
 WECHAT_API = "https://api.weixin.qq.com/cgi-bin"
@@ -64,11 +64,11 @@ def build_reply_xml(
     ts = int(create_time if create_time is not None else time.time())
     return (
         "<xml>"
-        f"<ToUserName><![CDATA[{to_user}]]></ToUserName>"
-        f"<FromUserName><![CDATA[{from_user}]]></FromUserName>"
+        f"<ToUserName>{cdata(to_user)}</ToUserName>"
+        f"<FromUserName>{cdata(from_user)}</FromUserName>"
         f"<CreateTime>{ts}</CreateTime>"
         "<MsgType><![CDATA[text]]></MsgType>"
-        f"<Content><![CDATA[{content}]]></Content>"
+        f"<Content>{cdata(content)}</Content>"
         "</xml>"
     )
 
