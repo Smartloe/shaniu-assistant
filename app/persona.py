@@ -47,6 +47,12 @@ class Persona:
     def auth_enabled(self) -> bool:
         return bool(self._boot_password)
 
+    def is_boot_password(self, text: str) -> bool:
+        """判断 text 是否正是开机密码（用于历史打码，防止密码随历史发给模型）。"""
+        return bool(self._boot_password) and hmac.compare_digest(
+            text.strip().encode(), self._boot_password.encode()
+        )
+
     def handle_command(self, state: SessionState, text: str) -> str | None:
         """若 text 是说明书指令，返回固定回复并更新状态；否则返回 None 交给大模型。"""
         msg = text.strip()
@@ -63,7 +69,7 @@ class Persona:
 
         if state.awaiting_password:
             state.awaiting_password = False
-            if hmac.compare_digest(msg, self._boot_password):
+            if hmac.compare_digest(msg.encode(), self._boot_password.encode()):
                 state.booted = True
                 state.illegal_ops = 0
                 return BOOT_SUCCESS

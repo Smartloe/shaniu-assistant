@@ -26,12 +26,15 @@ async def _daily_briefing(args: dict) -> str:
             lines.append("⏰ 待办提醒：")
             for j in jobs:
                 nxt = datetime.fromisoformat(j["next_run"])
+                # next_run 以 UTC 存储，展示前转回本地时区（否则会差 8 小时）
+                tz = ZoneInfo("Asia/Shanghai")
+                nxt = nxt.astimezone(tz) if nxt.tzinfo else nxt.replace(tzinfo=tz)
                 lines.append(f"  - {nxt:%H:%M}「{j['text']}」")
         else:
             lines.append("⏰ 待办提醒：暂无，今天很清爽。")
     facts = ctx.get("facts")
-    if facts is not None:
-        remembered = facts.all()
+    if facts is not None and ctx.get("facts_recall_allowed") is not False:
+        remembered = facts.all(str(ctx.get("principal") or "owner"))
         if remembered:
             lines.append(f"🧠 长期记忆：已记住 {len(remembered)} 条事实。")
     return "\n".join(lines)

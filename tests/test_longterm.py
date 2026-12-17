@@ -159,3 +159,57 @@ def test_channel_sender_does_not_get_owner_facts(tmp_path):
     r = client.post("/webhook/qq", json={"message": "你好", "user_id": "777"})
     assert r.status_code == 200
     assert "主人的私事" in StubLLM.last_messages[0]["content"]
+
+
+def test_group_recall_suppressed(tmp_path):
+    store = FactStore(str(tmp_path / "f.db"))
+    store.set("生日", "3月5日")
+    registry = ToolRegistry()
+    for tool in make_longterm_tools(store):
+        registry.register(tool)
+    group_ctx = {"principal": "owner", "facts_recall_allowed": False}
+    out = run(registry.execute("recall_facts", "{}", context=group_ctx))
+    assert "群聊中不查询" in out and "3月5日" not in out
+    store.close()
+
+
+def test_boot_password_not_stored_in_history(tmp_path):
+    settings = Settings(
+        openai_api_key="test-key",
+        db_path=str(tmp_path / "a.db"),
+        _env_file=None,
+        boot_password="pw123",
+    )
+    store = ConversationStore(settings.db_path)
+    app = create_app(settings, StubLLM(), store, facts=FactStore(settings.db_path))
+    client = TestClient(app)
+    r = client.post("/chat", json={"message": "开机"})
+    conv_id = r.json()["conversation_id"]
+    r = client.post("/chat", json={"message": "pw123", "conversation_id": conv_id})
+    assert "认证成功" in r.json()["response"]
+    history = store.history(conv_id)
+    assert all("pw123" not in m["content"] for m in history)
+    assert any("开机密码已隐藏" in m["content"] for m in history)
+    # 下一轮发给模型的提示里也不能出现密码
+    client.post("/chat", json={"message": "你好", "conversation_id": conv_id})
+    assert all("pw123" not in m["content"] for m in StubLLM.last_messages)
+
+
+def test_daily_briefing_formats_reminder_in_local_time(tmp_path):
+    from datetime import UTC, datetime
+
+    from app.scheduler import JobStore, Scheduler
+    from skills.daily_briefing.tools import TOOLS
+
+    store = JobStore(str(tmp_path / "j.db"))
+    store.add("c1", "喝水", datetime(2026, 12, 17, 2, 0, tzinfo=UTC))  # = 10:00+08
+    scheduler = Scheduler(store)
+    registry = ToolRegistry()
+    for tool in TOOLS:
+        registry.register(tool)
+    out = run(
+        registry.execute(
+            "daily_briefing", "{}", context={"scheduler": scheduler, "conversation_id": "c1"}
+        )
+    )
+    assert "10:00「喝水」" in out

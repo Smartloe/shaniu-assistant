@@ -103,6 +103,7 @@ class WebhookRequest(BaseModel):
     text: str | None = Field(None, description="消息文本（与 message 二选一）")
     user_id: str | None = Field(None, description="渠道侧用户 ID")
     conversation_id: str | None = Field(None, description="会话 ID，留空则按渠道+用户生成")
+    is_group: bool = Field(False, description="是否群聊（群聊不注入/不查询长期事实）")
 
 
 class BootRequest(BaseModel):
@@ -228,12 +229,15 @@ def create_app(
         allow_headers=["Content-Type", "X-API-Key"],
     )
 
-    def _prepare(req: ChatRequest) -> tuple[str, SessionState, str | None]:
+    def _prepare(req: ChatRequest) -> tuple[str, SessionState, str | None, str]:
         conv_id = req.conversation_id or store.create_conversation(title=req.message[:30])
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
+        was_awaiting_password = state.awaiting_password
         canned = persona.handle_command(state, req.message)
-        return conv_id, state, canned
+        # 开机密码尝试不落库原文，避免密码随会话历史发给模型服务商
+        stored_text = "（开机密码已隐藏）" if was_awaiting_password else req.message
+        return conv_id, state, canned, stored_text
 
     def _build_messages(
         conv_id: str,
@@ -246,7 +250,11 @@ def create_app(
         fact_block = facts.prompt_block(principal) if inject_facts else ""
         system = persona.system_prompt(state) + fact_block
         messages = [{"role": "system", "content": system}]
-        messages.extend(store.history(conv_id, settings.max_history_chars))
+        for item in store.history(conv_id, settings.max_history_chars):
+            # 历史里若有旧版存下的开机密码原文，发送前打码（防旧库泄露）
+            if item["role"] == "user" and persona.is_boot_password(item["content"]):
+                item = {**item, "content": "（开机密码已隐藏）"}
+            messages.append(item)
         messages.append({"role": "user", "content": user_text})
         return messages
 
@@ -260,14 +268,18 @@ def create_app(
         use_tools: bool = True,
         principal: str = OWNER_PRINCIPAL,
         inject_facts: bool = True,
+        facts_recall_allowed: bool = True,
     ) -> tuple[str, ChatResult | None]:
         """共用聊天管线：说明书指令拦截 → 大模型（可带工具）→ 能量结算 → 落库。
 
         返回 (回复文本, 模型结果)；说明书固定回复时模型结果为 None。
         """
+        was_awaiting_password = state.awaiting_password
         canned = persona.handle_command(state, user_text)
         if canned is not None:
-            store.append(conv_id, "user", user_text)
+            # 开机密码尝试不落库原文，避免密码随会话历史发给模型服务商
+            stored_text = "（开机密码已隐藏）" if was_awaiting_password else user_text
+            store.append(conv_id, "user", stored_text)
             store.append(conv_id, "assistant", canned)
             return canned, None
         result = await llm.chat(
@@ -281,6 +293,7 @@ def create_app(
                 "scheduler": scheduler,
                 "facts": facts,
                 "principal": principal,
+                "facts_recall_allowed": facts_recall_allowed,
             },
         )
         alert = persona.consume_energy(state)
@@ -294,12 +307,18 @@ def create_app(
         text: str,
         principal: str = OWNER_PRINCIPAL,
         inject_facts: bool = True,
+        facts_recall_allowed: bool = True,
     ) -> str:
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
         try:
             reply, _result = await _run_chat(
-                conv_id, state, text, principal=principal, inject_facts=inject_facts
+                conv_id,
+                state,
+                text,
+                principal=principal,
+                inject_facts=inject_facts,
+                facts_recall_allowed=facts_recall_allowed,
             )
             return reply
         except LLMError as exc:
@@ -372,12 +391,13 @@ def create_app(
             store.append(conv_id, "user", f"[{sender_label}] {inbound.text}")
             logger.debug("群聊不回应 %s: %s", conv_id, reason)
             return None
-        # 群聊：事实按发言者隔离存取，但不注入系统提示（回复对全群可见）
+        # 群聊：事实按发言者隔离存取，但不注入、不查询（回复对全群可见，防私聊事实外泄）
         reply = await _chat_on_conv(
             conv_id,
             inbound.text,
             principal=_principal_for(inbound.channel, inbound.sender_id or inbound.user_id),
             inject_facts=False,
+            facts_recall_allowed=False,
         )
         policy_engine.mark_replied(event)
         return reply
@@ -449,7 +469,7 @@ def create_app(
 
     @app.post("/chat/stream", dependencies=[Depends(require_api_key)])
     async def chat_stream(req: ChatRequest) -> StreamingResponse:
-        conv_id, state, canned = _prepare(req)
+        conv_id, state, canned, stored_text = _prepare(req)
 
         async def events() -> AsyncIterator[str]:
             def sse(payload: dict) -> str:
@@ -457,7 +477,7 @@ def create_app(
 
             yield sse({"type": "meta", "conversation_id": conv_id})
             if canned is not None:
-                store.append(conv_id, "user", req.message)
+                store.append(conv_id, "user", stored_text)
                 store.append(conv_id, "assistant", canned)
                 yield sse({"type": "delta", "content": canned})
                 yield sse({"type": "done", "energy": state.energy, "mode": state.mode})
@@ -688,6 +708,8 @@ def create_app(
                 state,
                 text,
                 principal=_principal_for(channel, req.user_id or "anonymous"),
+                inject_facts=not req.is_group,
+                facts_recall_allowed=not req.is_group,
             )
         except LLMError as exc:
             logger.error("模型调用失败: %s", exc)

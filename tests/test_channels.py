@@ -100,9 +100,12 @@ def test_telegram_handle_update_flow():
         if "api.telegram.org" in url:
             sent.append(json.loads(request.content))
             return httpx.Response(200, json={"ok": True})
-        # 傻妞服务 /chat
+        # 傻妞服务渠道 Webhook：必须带发送者 user_id 做事实隔离
+        assert "/webhook/telegram" in url
         body = json.loads(request.content)
         assert body["conversation_id"] == "telegram:99"
+        assert body["user_id"] == "7"
+        assert body["is_group"] is False
         return httpx.Response(200, json={"response": "希瑞哥哥，现在是上午。"})
 
     bot = TelegramBot(token="test-token", transport=httpx.MockTransport(handler))
@@ -117,3 +120,50 @@ def test_telegram_handle_update_flow():
 
     assert asyncio.run(go()) is True
     assert sent and sent[0]["text"] == "希瑞哥哥，现在是上午。"
+
+
+def test_telegram_offset_advances_only_after_success():
+    state = {"send_failures": 1}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "getUpdates" in url:
+            offset = int(request.url.params.get("offset", "0"))
+            if offset > 5:
+                return httpx.Response(200, json={"ok": True, "result": []})
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "result": [
+                        {
+                            "update_id": 5,
+                            "message": {
+                                "from": {"id": 7},
+                                "chat": {"id": 99, "type": "private"},
+                                "text": "你好",
+                            },
+                        }
+                    ],
+                },
+            )
+        if "sendMessage" in url:
+            if state["send_failures"] > 0:
+                state["send_failures"] -= 1
+                return httpx.Response(500, json={"ok": False})
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json={"response": "你好呀"})
+
+    bot = TelegramBot(token="t", transport=httpx.MockTransport(handler))
+
+    async def go() -> tuple[int, int]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            first = await bot.poll_once(client)
+            offset_after_fail = bot._offset
+            second = await bot.poll_once(client)
+            return (first, offset_after_fail) if second == 1 else (first, -1)
+
+    first, offset_after_fail = asyncio.run(go())
+    assert first == 0
+    assert offset_after_fail == 0  # 失败时不推进 offset，下一轮重试成功
+    assert bot._offset == 6

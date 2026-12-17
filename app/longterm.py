@@ -143,6 +143,10 @@ def make_longterm_tools(store: FactStore) -> list[Tool]:
         return f"已记住：{key} = {value}。"
 
     async def _recall_facts(args: dict) -> str:
+        ctx = args.get("_context") or {}
+        if ctx.get("facts_recall_allowed") is False:
+            # 群聊回复对全群可见：禁止查询长期事实，防止私聊里记的事实被说到群里
+            return "群聊中不查询长期记忆，以免泄露个人信息；私聊里可以问我。"
         query = str(args.get("query", "")).strip()
         principal = _principal_of(args)
         facts = store.search(query, principal) if query else store.all(principal)

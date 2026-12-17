@@ -1,4 +1,7 @@
-"""Telegram 渠道适配器：长轮询 getUpdates → 转发到傻妞 /chat → sendMessage 回复。
+"""Telegram 渠道适配器：长轮询 getUpdates → 转发到傻妞 /webhook/telegram → sendMessage 回复。
+
+走通用 Webhook 而非 /chat：带上发送者 user_id 与群聊标记，
+让服务端按发送者隔离长期事实（陌生人不会拿到主人的记忆）。
 
 独立入口：python -m app.telegram_bot
 环境变量：TELEGRAM_BOT_TOKEN（必填）、SHANIU_API_BASE（默认 http://localhost:8000）、
@@ -38,6 +41,7 @@ def parse_update(update: dict) -> dict | None:
         "user_id": sender.get("id"),
         "text": text,
         "conversation_id": f"telegram:{chat_id}",
+        "is_group": chat.get("type") in ("group", "supergroup"),
     }
 
 
@@ -62,15 +66,22 @@ class TelegramBot:
         self.service_api_key = service_api_key
         self.transport = transport
         self._offset = 0
+        self._failures: dict[int, int] = {}
 
     def _headers(self) -> dict:
         return {"X-API-Key": self.service_api_key} if self.service_api_key else {}
 
     async def ask_shaniu(self, client: httpx.AsyncClient, parsed: dict) -> str:
+        # 走渠道 Webhook：服务端按 user_id 隔离长期事实，群聊不注入/不查询
         resp = await client.post(
-            f"{self.api_base}/chat",
+            f"{self.api_base}/webhook/telegram",
             headers=self._headers(),
-            json={"message": parsed["text"], "conversation_id": parsed["conversation_id"]},
+            json={
+                "message": parsed["text"],
+                "user_id": str(parsed["user_id"] or ""),
+                "conversation_id": parsed["conversation_id"],
+                "is_group": bool(parsed.get("is_group")),
+            },
         )
         resp.raise_for_status()
         return resp.json().get("response", "")
@@ -102,8 +113,23 @@ class TelegramBot:
         resp.raise_for_status()
         handled = 0
         for update in resp.json().get("result", []):
-            self._offset = max(self._offset, int(update.get("update_id", 0)) + 1)
-            if await self.handle_update(client, update):
+            update_id = int(update.get("update_id", 0))
+            try:
+                ok = await self.handle_update(client, update)
+            except Exception as exc:
+                # 处理失败不推进 offset，下一轮重试，避免回复丢失；
+                # 同一 update 连续失败 3 次则丢弃，防止毒消息卡死轮询。
+                self._failures[update_id] = self._failures.get(update_id, 0) + 1
+                if self._failures[update_id] >= 3:
+                    logger.warning("Telegram update %s 处理失败 3 次，丢弃: %s", update_id, exc)
+                    self._offset = max(self._offset, update_id + 1)
+                    self._failures.pop(update_id, None)
+                    continue
+                logger.warning("Telegram update %s 处理失败，下轮重试: %s", update_id, exc)
+                break
+            self._offset = max(self._offset, update_id + 1)
+            self._failures.pop(update_id, None)
+            if ok:
                 handled += 1
         return handled
 
