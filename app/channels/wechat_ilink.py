@@ -383,6 +383,8 @@ class ILinkService:
             status="confirmed" if client.store.credentials.logged_in else "idle"
         )
         self.paused_until: float = 0.0
+        self._cursor_failures: int = 0
+        self._failed_buf: str = ""
         self._monitor_task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
 
@@ -507,20 +509,43 @@ class ILinkService:
             logger.warning("iLink getupdates ret=%s %s", resp.get("ret"), resp.get("errmsg", ""))
             return "error", 0
         creds = self.client.store.credentials
-        new_buf = resp.get("get_updates_buf") or ""
-        if new_buf:
-            creds.get_updates_buf = str(new_buf)
+        new_buf = str(resp.get("get_updates_buf") or "")
         handled = 0
+        all_ok = True
         for inbound in parse_updates(resp):
             ctx_token = inbound.target.get("context_token", "")
             if ctx_token:
                 creds.context_tokens[inbound.user_id] = ctx_token
-            await self._handle_message(inbound)
-            handled += 1
+            if await self._handle_message(inbound):
+                handled += 1
+            else:
+                all_ok = False
+        # 游标只在整批处理/发送成功后推进；失败则保留旧游标，下一轮重试，
+        # 避免回复丢失。同一批连续失败 3 次则推进丢弃，防止毒消息卡死轮询。
+        if all_ok:
+            self._cursor_failures = 0
+            self._failed_buf = ""
+            if new_buf:
+                creds.get_updates_buf = new_buf
+        else:
+            if new_buf == self._failed_buf:
+                self._cursor_failures += 1
+            else:
+                self._failed_buf = new_buf
+                self._cursor_failures = 1
+            if self._cursor_failures >= 3:
+                logger.warning("iLink 同一批消息处理失败 3 次，推进游标丢弃")
+                self._cursor_failures = 0
+                self._failed_buf = ""
+                if new_buf:
+                    creds.get_updates_buf = new_buf
+            else:
+                logger.warning("iLink 本批处理未完全成功，保留游标下轮重试")
         self.client.store.save()
         return "ok", handled
 
-    async def _handle_message(self, inbound: InboundMessage) -> None:
+    async def _handle_message(self, inbound: InboundMessage) -> bool:
+        """处理一条消息；返回 False 表示回复发送失败（游标不应推进，需重试）。"""
         creds = self.client.store.credentials
         ctx_token = creds.context_tokens.get(
             inbound.user_id, inbound.target.get("context_token", "")
@@ -531,13 +556,16 @@ class ILinkService:
             logger.warning("iLink 聊天管线异常: %s", exc)
             reply = "傻妞暂时联系不上主机，请稍后再试。"
         if reply is None:
-            return  # 群聊策略决定不回应（已记录上下文）
+            return True  # 群聊策略决定不回应（已记录上下文）
         await self.client.send_typing(inbound.user_id, ctx_token, status=1)
+        ok = True
         try:
             await self.client.send_text(inbound.user_id, reply, ctx_token)
         except (httpx.HTTPError, ILinkError) as exc:
             logger.warning("iLink 回复发送失败: %s", exc)
+            ok = False
         await self.client.send_typing(inbound.user_id, ctx_token, status=2)
+        return ok
 
     async def _monitor_loop(self) -> None:
         failures = 0

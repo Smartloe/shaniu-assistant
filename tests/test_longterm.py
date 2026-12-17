@@ -213,3 +213,34 @@ def test_daily_briefing_formats_reminder_in_local_time(tmp_path):
         )
     )
     assert "10:00「喝水」" in out
+
+
+def test_telegram_group_webhook_applies_group_policy(tmp_path):
+    settings = Settings(
+        openai_api_key="test-key",
+        db_path=str(tmp_path / "a.db"),
+        _env_file=None,
+        owner_ids="telegram:777",
+    )
+    app = create_app(
+        settings,
+        StubLLM(),
+        ConversationStore(settings.db_path),
+        facts=FactStore(settings.db_path),
+    )
+    client = TestClient(app)
+    base = {
+        "message": "大家好",
+        "user_id": "999",
+        "conversation_id": "telegram:-100",
+        "is_group": True,
+        "group_id": "-100",
+    }
+    # 默认艾特模式：没 @ 机器人 → 不回应
+    r = client.post("/webhook/telegram", json=base)
+    assert r.status_code == 200
+    assert r.json()["skipped"] is True and r.json()["response"] == ""
+    # @ 机器人 → 回应
+    r = client.post("/webhook/telegram", json={**base, "mentions": ["telegram-bot"]})
+    assert r.status_code == 200
+    assert r.json()["skipped"] is False and r.json()["response"]

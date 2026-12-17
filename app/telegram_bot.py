@@ -25,8 +25,12 @@ TELEGRAM_API = "https://api.telegram.org"
 # ---------------------------------------------------------------- 纯函数（可单测）
 
 
-def parse_update(update: dict) -> dict | None:
-    """从 Telegram update 中提取文本消息；非文本消息返回 None。"""
+def parse_update(update: dict, bot_username: str = "") -> dict | None:
+    """从 Telegram update 中提取文本消息；非文本消息返回 None。
+
+    群聊额外提取 group_id / 是否 @ 机器人 / 是否回复机器人，
+    供服务端群聊策略（艾特/静默/冷却/上限）判断。
+    """
     message = update.get("message") or update.get("edited_message")
     if not isinstance(message, dict):
         return None
@@ -36,12 +40,31 @@ def parse_update(update: dict) -> dict | None:
     if not text or chat_id is None:
         return None
     sender = message.get("from") or {}
+    is_group = chat.get("type") in ("group", "supergroup")
+    mentions: list[str] = []
+    for entity in message.get("entities") or []:
+        if not isinstance(entity, dict):
+            continue
+        if entity.get("type") == "mention" and bot_username:
+            start = int(entity.get("offset", 0))
+            length = int(entity.get("length", 0))
+            if text[start : start + length].lower() == f"@{bot_username.lower()}":
+                mentions.append("telegram-bot")
+        elif entity.get("type") == "text_mention":
+            user = entity.get("user") or {}
+            if user.get("is_bot"):
+                mentions.append("telegram-bot")
+    reply_to = message.get("reply_to_message") or {}
+    reply_from = reply_to.get("from") or {}
     return {
         "chat_id": chat_id,
         "user_id": sender.get("id"),
         "text": text,
         "conversation_id": f"telegram:{chat_id}",
-        "is_group": chat.get("type") in ("group", "supergroup"),
+        "is_group": is_group,
+        "group_id": str(chat_id) if is_group else "",
+        "mentions": mentions,
+        "is_reply_to_bot": bool(reply_from.get("is_bot")),
     }
 
 
@@ -60,10 +83,12 @@ class TelegramBot:
         api_base: str = "http://localhost:8000",
         service_api_key: str = "",
         transport: httpx.AsyncBaseTransport | None = None,
+        bot_username: str = "",
     ) -> None:
         self.token = token
         self.api_base = api_base.rstrip("/")
         self.service_api_key = service_api_key
+        self.bot_username = bot_username
         self.transport = transport
         self._offset = 0
         self._failures: dict[int, int] = {}
@@ -81,6 +106,9 @@ class TelegramBot:
                 "user_id": str(parsed["user_id"] or ""),
                 "conversation_id": parsed["conversation_id"],
                 "is_group": bool(parsed.get("is_group")),
+                "group_id": parsed.get("group_id") or None,
+                "mentions": parsed.get("mentions") or [],
+                "is_reply_to_bot": bool(parsed.get("is_reply_to_bot")),
             },
         )
         resp.raise_for_status()
@@ -94,7 +122,7 @@ class TelegramBot:
         resp.raise_for_status()
 
     async def handle_update(self, client: httpx.AsyncClient, update: dict) -> bool:
-        parsed = parse_update(update)
+        parsed = parse_update(update, self.bot_username)
         if parsed is None:
             return False
         try:
@@ -102,6 +130,8 @@ class TelegramBot:
         except httpx.HTTPError as exc:
             logger.warning("傻妞服务调用失败: %s", exc)
             reply = "傻妞暂时联系不上主机，请稍后再试。"
+        if not reply:
+            return True  # 群聊策略决定不回应（未被 @ / 静默 / 冷却中）
         await self.send_reply(client, parsed["chat_id"], reply)
         return True
 
@@ -153,6 +183,7 @@ def main() -> None:
         token=token,
         api_base=os.environ.get("SHANIU_API_BASE", "http://localhost:8000"),
         service_api_key=os.environ.get("SERVICE_API_KEY", ""),
+        bot_username=os.environ.get("TELEGRAM_BOT_USERNAME", "").lstrip("@"),
     )
     asyncio.run(bot.run())
 

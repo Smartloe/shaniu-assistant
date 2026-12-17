@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import __version__
+from app.channels import InboundMessage
 from app.channels import dingtalk as dingtalk_ch
 from app.channels import feishu as feishu_ch
 from app.channels import qq as qq_ch
@@ -103,7 +104,12 @@ class WebhookRequest(BaseModel):
     text: str | None = Field(None, description="消息文本（与 message 二选一）")
     user_id: str | None = Field(None, description="渠道侧用户 ID")
     conversation_id: str | None = Field(None, description="会话 ID，留空则按渠道+用户生成")
-    is_group: bool = Field(False, description="是否群聊（群聊不注入/不查询长期事实）")
+    is_group: bool = Field(False, description="是否群聊（走群聊策略管线，不注入/不查询长期事实）")
+    group_id: str | None = Field(None, description="群聊 ID（is_group 时必填，策略按群生效）")
+    mentions: list[str] = Field(
+        default_factory=list, description="被 @ 的对象标识（Telegram 机器人被 @ 时传 telegram-bot）"
+    )
+    is_reply_to_bot: bool = Field(False, description="是否回复机器人消息")
 
 
 class BootRequest(BaseModel):
@@ -363,6 +369,7 @@ def create_app(
             "dingtalk": "dingtalk-bot",
             "wechat": "",
             "wecom": "",
+            "telegram": "telegram-bot",
         },
         llm_judge=_llm_judge if settings.proactive_llm_judge else None,
     )
@@ -699,6 +706,32 @@ def create_app(
         text = (req.message or req.text or "").strip()
         if not text:
             raise HTTPException(status_code=422, detail="消息为空")
+        if req.is_group:
+            # 群聊走统一策略管线：主人指令 → 触发模式/冷却/上限判断 → 回复或静默
+            group_id = req.group_id or (req.conversation_id or "").removeprefix(f"{channel}:")
+            if not group_id:
+                raise HTTPException(status_code=422, detail="群聊消息缺少 group_id")
+            inbound = InboundMessage(
+                channel=channel,
+                user_id=req.user_id or "anonymous",
+                text=text,
+                group_id=group_id,
+                mentions=list(req.mentions),
+                is_reply_to_bot=req.is_reply_to_bot,
+                sender_id=req.user_id or "",
+            )
+            reply = await _channel_message(inbound)
+            state = session_of(inbound.conversation_id)
+            return {
+                "channel": channel,
+                "conversation_id": inbound.conversation_id,
+                "response": reply or "",
+                "skipped": reply is None,
+                "tools_used": [],
+                "energy": state.energy,
+                "mode": state.mode,
+                "timestamp": datetime.now().isoformat(),
+            }
         conv_id = req.conversation_id or f"{channel}:{req.user_id or 'anonymous'}"
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)

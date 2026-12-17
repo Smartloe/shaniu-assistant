@@ -167,3 +167,20 @@ def test_telegram_offset_advances_only_after_success():
     assert first == 0
     assert offset_after_fail == 0  # 失败时不推进 offset，下一轮重试成功
     assert bot._offset == 6
+
+
+def test_telegram_parse_update_group_mention():
+    update = {
+        "update_id": 9,
+        "message": {
+            "from": {"id": 7},
+            "chat": {"id": -100, "type": "supergroup"},
+            "text": "@shaniu_bot 现在几点",
+            "entities": [{"type": "mention", "offset": 0, "length": 11}],
+        },
+    }
+    parsed = parse_update(update, bot_username="shaniu_bot")
+    assert parsed["is_group"] is True
+    assert parsed["group_id"] == "-100"
+    assert parsed["mentions"] == ["telegram-bot"]
+    assert parsed["is_reply_to_bot"] is False

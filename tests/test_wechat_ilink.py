@@ -320,3 +320,46 @@ def test_ilink_endpoints(tmp_path):
     assert r4.json()["status"] == "logged_out"
     assert client.get("/channels/wechat/status").json()["logged_in"] is False
     assert not (tmp_path / "ilink.json").exists()
+
+
+def test_poll_once_cursor_not_advanced_on_send_failure(tmp_path):
+    batch = {
+        "ret": 0,
+        "get_updates_buf": "buf-next",
+        "msgs": [
+            {
+                "message_type": 1,
+                "from_user_id": "u1",
+                "context_token": "ctx-abc",
+                "item_list": [{"type": 1, "text_item": {"text": "现在几点"}}],
+            }
+        ],
+    }
+    server = FakeILinkServer(updates=[dict(batch), dict(batch)])
+    orig_handler = server.handler
+    state = {"send_failures": 1}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sendmessage") and state["send_failures"] > 0:
+            state["send_failures"] -= 1
+            return httpx.Response(500, json={"ret": -1})
+        return orig_handler(request)
+
+    store = CredentialStore(str(tmp_path / "ilink.json"))
+    client = ILinkClient(store, transport=httpx.MockTransport(handler))
+
+    async def chat(inbound):
+        return f"回复：{inbound.text}"
+
+    service = ILinkService(client, chat)
+    store.credentials.bot_token = "bot-token-xyz"
+    store.credentials.get_updates_buf = "buf-old"
+    store.save()
+
+    result, handled = run(service.poll_once())
+    assert result == "ok" and handled == 0
+    assert store.credentials.get_updates_buf == "buf-old"  # 发送失败不推进游标
+
+    result, handled = run(service.poll_once())
+    assert (result, handled) == ("ok", 1)
+    assert store.credentials.get_updates_buf == "buf-next"  # 重试成功后才推进
