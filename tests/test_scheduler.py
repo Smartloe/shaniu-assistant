@@ -163,3 +163,22 @@ def test_reminder_callback_failure_retries_with_backoff(tmp_path):
     assert store.events()[0]["text"] == "喝水"
     assert store.list() == []
     store.close()
+
+
+def test_reminder_backoff_does_not_overflow_after_many_failures(tmp_path):
+    """failures 极大（连续失败上千次）时退避计算不能溢出，仍按上限重试。"""
+    store = JobStore(str(tmp_path / "j.db"))
+
+    def always_fail(job):
+        raise RuntimeError("still down")
+
+    scheduler = Scheduler(store, on_fire=always_fail, retry_base_seconds=60)
+    now = datetime(2026, 12, 17, 10, 0, tzinfo=TZ)
+    job_id = store.add("conv1", "喝水", now - timedelta(minutes=1))
+    store._conn.execute("UPDATE jobs SET failures = 2000 WHERE id = ?", (job_id,))
+    store._conn.commit()
+
+    assert run(scheduler.tick(now)) == []
+    jobs = store.list()
+    assert len(jobs) == 1 and jobs[0]["failures"] == 2001
+    store.close()

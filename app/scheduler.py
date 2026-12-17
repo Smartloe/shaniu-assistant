@@ -209,8 +209,11 @@ class Scheduler:
                     self.on_fire(job)
             except Exception as exc:
                 failures = int(job.get("failures") or 0)
+                # 指数封顶：failures 极大时 2**failures 会溢出成 inf/异常，
+                # 退避本就被 retry_max_seconds 截断，封顶不改变实际延迟。
                 delay = min(
-                    self.retry_base_seconds * (2**failures), self.retry_max_seconds
+                    self.retry_base_seconds * (2 ** min(failures, 60)),
+                    self.retry_max_seconds,
                 )
                 logger.warning(
                     "提醒投递失败 job=%s（第 %d 次，%.0f 秒后重试）: %s",
