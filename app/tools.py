@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import logging
 import math
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -295,6 +297,166 @@ def make_web_search_tool(
     )
 
 
+# ---------------------------------------------------------------- 异步全双工工具（v3）
+
+
+@dataclass
+class AsyncTask:
+    task_id: str
+    tool_name: str
+    status: str = "running"  # running / done / stopped / failed
+    result: str = ""
+    created_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+
+
+class AsyncToolRunner:
+    """耗时工具的 start/stop 异步执行：start 立即返回 Started，
+    完成后把结果以事件回投（context 里的 event_bus，若有），可中途 stop。"""
+
+    def __init__(self) -> None:
+        self.tasks: dict[str, AsyncTask] = {}
+        self._handles: dict[str, asyncio.Task] = {}
+        self._counter = 0
+
+    async def start(
+        self,
+        registry: ToolRegistry,
+        tool_name: str,
+        arguments: str | dict,
+        context: dict | None = None,
+    ) -> str:
+        self._counter += 1
+        task_id = f"task-{self._counter}"
+        record = AsyncTask(task_id=task_id, tool_name=tool_name)
+        self.tasks[task_id] = record
+
+        async def _run() -> None:
+            try:
+                record.result = await registry.execute(tool_name, arguments, context)
+                record.status = "done"
+            except asyncio.CancelledError:
+                record.status = "stopped"
+                raise
+            except Exception as exc:  # execute 本身不抛，这里兜底
+                record.status = "failed"
+                record.result = f"工具 {tool_name} 执行失败：{exc}"
+            finally:
+                record.finished_at = time.time()
+            bus = (context or {}).get("event_bus")
+            if bus is not None:
+                from app.events import Trigger
+
+                await bus.publish(
+                    Trigger(
+                        source="tool",
+                        kind="tool_result",
+                        text=record.result,
+                        thread_id=(context or {}).get("conversation_id", ""),
+                        meta={"task_id": task_id, "tool_name": tool_name},
+                    )
+                )
+
+        self._handles[task_id] = asyncio.create_task(_run())
+        return f"Started: task_id={task_id}（{tool_name} 已在后台执行，用 async_result 查询结果）"
+
+    def stop(self, task_id: str) -> str:
+        handle = self._handles.get(task_id)
+        record = self.tasks.get(task_id)
+        if record is None or handle is None:
+            return f"任务 {task_id} 不存在。"
+        if handle.done():
+            return f"任务 {task_id} 已结束（状态：{record.status}）。"
+        handle.cancel()
+        record.status = "stopped"
+        return f"已停止任务 {task_id}。"
+
+    def result(self, task_id: str) -> str:
+        record = self.tasks.get(task_id)
+        if record is None:
+            return f"任务 {task_id} 不存在。"
+        if record.status == "running":
+            return f"任务 {task_id} 仍在执行中，请稍后再查。"
+        return record.result or f"任务 {task_id} 状态：{record.status}"
+
+
+def register_async_tools(registry: ToolRegistry, runner: AsyncToolRunner) -> None:
+    """为耗时工具注册异步版入口（保留同步版兼容）：web_search_start/stop/result。"""
+
+    async def _search_start(args: dict) -> str:
+        return await runner.start(
+            registry, "web_search", {"query": args.get("query", "")}, args.get("_context")
+        )
+
+    async def _search_stop(args: dict) -> str:
+        return runner.stop(str(args.get("task_id", "")))
+
+    async def _search_result(args: dict) -> str:
+        return runner.result(str(args.get("task_id", "")))
+
+    registry.register(
+        Tool(
+            name="web_search_start",
+            description="异步启动网络搜索，立即返回 Started 与 task_id，不阻塞对话；"
+            "适合预计耗时较长的搜索，完成后用 web_search_result 取结果。",
+            parameters={
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "搜索关键词"}},
+                "required": ["query"],
+            },
+            func=_search_start,
+        )
+    )
+    registry.register(
+        Tool(
+            name="web_search_stop",
+            description="停止一个正在后台执行的异步搜索任务。",
+            parameters={
+                "type": "object",
+                "properties": {"task_id": {"type": "string", "description": "任务 ID"}},
+                "required": ["task_id"],
+            },
+            func=_search_stop,
+        )
+    )
+    registry.register(
+        Tool(
+            name="web_search_result",
+            description="查询异步搜索任务的结果（未完成时提示仍在执行）。",
+            parameters={
+                "type": "object",
+                "properties": {"task_id": {"type": "string", "description": "任务 ID"}},
+                "required": ["task_id"],
+            },
+            func=_search_result,
+        )
+    )
+
+
+def make_read_spill_tool(spills) -> Tool:
+    """链式召回展开工具：按 spill_id 读取溢出的全文（v3 Inline & Spill）。"""
+
+    async def _read_spill(args: dict) -> str:
+        spill_id = str(args.get("spill_id", "")).strip()
+        record = spills.read(spill_id)
+        if record is None:
+            return f"找不到溢出内容 {spill_id}。"
+        related = record.get("related_ids") or []
+        suffix = f"\n（关联对象：{', '.join(related)}）" if related else ""
+        return record["content"] + suffix
+
+    return Tool(
+        name="read_spill",
+        description="展开一段溢出到存储的长内容全文（上下文里只给了摘要与 spill 引用时使用）。",
+        parameters={
+            "type": "object",
+            "properties": {"spill_id": {"type": "string", "description": "溢出内容 ID"}},
+            "required": ["spill_id"],
+        },
+        func=_read_spill,
+    )
+
+
 def default_registry(transport: httpx.AsyncBaseTransport | None = None) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(
@@ -329,4 +491,5 @@ def default_registry(transport: httpx.AsyncBaseTransport | None = None) -> ToolR
     )
     registry.register(make_weather_tool(transport))
     registry.register(make_web_search_tool(transport))
+    register_async_tools(registry, AsyncToolRunner())
     return registry

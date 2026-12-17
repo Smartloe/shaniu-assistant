@@ -40,15 +40,19 @@ from app.channels.qq import OneBotClient, QQBotClient
 from app.channels.wechat import WeChatClient
 from app.channels.wechat_ilink import CredentialStore, ILinkClient, ILinkService
 from app.channels.wecom import WeComClient
+from app.events import EventBus, FastPathRules, SpillStore, Trigger
 from app.llm import ChatResult, LLMClient, LLMError
 from app.longterm import OWNER_PRINCIPAL, FactStore, make_longterm_tools
 from app.memory import ConversationStore
 from app.persona import Persona, SessionState
+from app.router import Router, format_reply, speculative_worth_delivering
 from app.scheduler import JobStore, Scheduler, compute_next_run, make_scheduler_tools
 from app.settings import Settings, load_settings
 from app.skills import load_skills
-from app.tools import ToolRegistry, default_registry
+from app.tools import ToolRegistry, default_registry, make_read_spill_tool
 from app.voice import AUDIO_CONTENT_TYPES, VoiceClient, VoiceError
+from app.watchdog import Watchdog
+from app.worker import WorkerManager
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -140,10 +144,56 @@ def create_app(
     persona = persona or Persona(settings.boot_password)
     facts = facts or FactStore(settings.db_path)
 
+    # Super-agent v3：事件总线 + Spill 存储 + Worker 管理 + Router + Watchdog
+    spill_store = SpillStore(settings.db_path)
+    event_bus = EventBus(rules=FastPathRules(accept_sources={"web", "scheduler"}))
+    worker_manager = WorkerManager(settings.db_path)
+    router = Router(
+        bus=event_bus,
+        workers=worker_manager,
+        spills=spill_store,
+        simple_max_chars=settings.router_simple_max_chars,
+        spill_budget_chars=settings.spill_inline_budget_chars,
+    )
+
+    def _infra_problems() -> list[str]:
+        problems: list[str] = []
+        for provider in llm.provider_status():
+            if not provider.get("available", True):
+                problems.append(f"模型服务商 {provider.get('name')} 当前不可用")
+        try:
+            facts.all()
+        except Exception as exc:
+            problems.append(f"数据库不可达：{exc}")
+        return problems
+
+    watchdog = Watchdog(
+        settings.db_path,
+        worker_manager,
+        stale_seconds=settings.watchdog_stale_seconds,
+        max_failures=settings.watchdog_max_failures,
+        interval_seconds=settings.watchdog_interval_seconds,
+        infra_check=_infra_problems,
+    )
+
     def _on_reminder_fire(job: dict) -> None:
         conv_id = job["conversation_id"] or "default"
         store.ensure_conversation(conv_id)
         store.append(conv_id, "assistant", f"⏰ 提醒：{job['text']}")
+        # 提醒到期也是环境事件：转成 Trigger 入总线供 Router/Watchdog 观测
+        trigger = Trigger(
+            source="scheduler",
+            kind="reminder",
+            text=str(job["text"]),
+            thread_id=conv_id,
+            meta={"explicit_request": True},
+        )
+        try:
+            import asyncio
+
+            asyncio.get_running_loop().create_task(event_bus.publish(trigger))
+        except RuntimeError:
+            pass
 
     if scheduler is None:
         scheduler = Scheduler(
@@ -162,6 +212,7 @@ def create_app(
             tools.register(tool)
         for tool in make_scheduler_tools(scheduler):
             tools.register(tool)
+        tools.register(make_read_spill_tool(spill_store))
         skill_result = load_skills(skills_dir or settings.skills_dir, tools)
 
     if voice is None:
@@ -218,6 +269,8 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         logger.info("傻妞服务启动 v%s，服务商: %s", __version__, [p.name for p in llm.providers])
         scheduler.start()
+        if settings.superagent_enabled:
+            watchdog.start()
         ilink_service = ilink_holder.get("service")
         if ilink_service is not None and ilink_service.logged_in:
             await ilink_service.client.notify(start=True)
@@ -225,6 +278,7 @@ def create_app(
         yield
         if ilink_service is not None:
             await ilink_service.stop_monitor()
+        await watchdog.stop()
         await scheduler.stop()
         await llm.aclose()
         store.close()
@@ -309,6 +363,7 @@ def create_app(
                 "facts": facts,
                 "principal": principal,
                 "facts_recall_allowed": facts_recall_allowed,
+                "event_bus": event_bus,
             },
         )
         alert = persona.consume_energy(state)
@@ -348,10 +403,90 @@ def create_app(
             return OWNER_PRINCIPAL
         return f"{channel}:{sender_id}"
 
+    async def _routed_chat(
+        conv_id: str,
+        text: str,
+        *,
+        source: str,
+        principal: str = OWNER_PRINCIPAL,
+        inject_facts: bool = True,
+        facts_recall_allowed: bool = True,
+    ) -> str:
+        """Super-agent 入站：事件入总线 → Router 分派（直回/Worker/Thread 直通）。
+
+        上层（渠道策略/私聊）已决定要回应，故 Trigger 标记 explicit_request，
+        Fast Path 直接准入；分派失败时回退到原聊天管线，保证行为兼容。
+        """
+        if not settings.superagent_enabled:
+            return await _chat_on_conv(
+                conv_id,
+                text,
+                principal=principal,
+                inject_facts=inject_facts,
+                facts_recall_allowed=facts_recall_allowed,
+            )
+        trigger = Trigger(
+            source=source,
+            kind="message",
+            text=text,
+            thread_id=conv_id,
+            meta={"explicit_request": True},
+        )
+
+        async def _direct(cid: str, t: str) -> str:
+            return await _chat_on_conv(
+                cid,
+                t,
+                principal=principal,
+                inject_facts=inject_facts,
+                facts_recall_allowed=facts_recall_allowed,
+            )
+
+        async def _worker(_worker_session, t: str) -> str:
+            return await _chat_on_conv(
+                _worker_session.conversation_id,
+                t,
+                principal=principal,
+                inject_facts=inject_facts,
+                facts_recall_allowed=facts_recall_allowed,
+            )
+
+        try:
+            reply = await router.dispatch(
+                trigger,
+                conversation_id=conv_id,
+                principal=principal,
+                direct_fn=_direct,
+                worker_fn=_worker,
+            )
+        except Exception as exc:
+            logger.warning("Router 分派失败，回退直连管线: %s", exc)
+            reply = None
+        if reply is None:
+            return await _direct(conv_id, text)
+        return reply
+
+    async def _draft_reply(conv_id: str, text: str, principal: str) -> str:
+        """投机执行草稿：只生成不落库，达价值门槛才由调用方交付。"""
+        state = session_of(conv_id)
+        try:
+            result = await llm.chat(
+                _build_messages(conv_id, state, text, principal, inject_facts=False),
+                temperature=settings.temperature,
+                max_tokens=settings.max_tokens,
+            )
+            return result.content
+        except LLMError as exc:
+            logger.warning("投机草稿生成失败: %s", exc)
+            return ""
+
     async def _channel_chat(channel: str, user_id: str, text: str) -> str:
-        """渠道私聊入口：会话 ID 为 f"{channel}:{user_id}"。"""
-        return await _chat_on_conv(
-            f"{channel}:{user_id}", text, principal=_principal_for(channel, user_id)
+        """渠道私聊入口：会话 ID 为 f"{channel}:{user_id}"，经 Router 分派。"""
+        return await _routed_chat(
+            f"{channel}:{user_id}",
+            text,
+            source=channel,
+            principal=_principal_for(channel, user_id),
         )
 
     # 群聊策略引擎（五种触发模式 + 频率控制 + 主人指令）
@@ -415,13 +550,45 @@ def create_app(
             store.append(conv_id, "user", f"[{sender_label}] {inbound.text}")
             logger.debug("群聊不回应 %s: %s", conv_id, reason)
             return None
+        principal = _principal_for(inbound.channel, inbound.sender_id or inbound.user_id)
+        # 投机执行（v3）：主动插话先后台生成草稿，达价值门槛才交付，否则静默丢弃
+        if settings.speculative_enabled and reason.startswith("proactive_score"):
+            try:
+                score = float(reason.split("=", 1)[1])
+            except (IndexError, ValueError):
+                score = 0.0
+            draft = await _draft_reply(conv_id, inbound.text, principal)
+            if not speculative_worth_delivering(
+                draft, score=score, min_score=settings.speculative_min_score
+            ):
+                store.append(conv_id, "user", f"[{sender_label}] {inbound.text}")
+                logger.debug("投机草稿未达门槛，静默丢弃 %s score=%.2f", conv_id, score)
+                return None
+            reply = format_reply(
+                draft,
+                channel=inbound.channel,
+                is_group=True,
+                im_group_max_chars=settings.im_group_reply_max_chars,
+            )
+            store.append(conv_id, "user", inbound.text)
+            store.append(conv_id, "assistant", reply)
+            if not defer_reply_record:
+                policy_engine.mark_replied(event)
+            return reply
         # 群聊：事实按发言者隔离存取，但不注入、不查询（回复对全群可见，防私聊事实外泄）
-        reply = await _chat_on_conv(
+        reply = await _routed_chat(
             conv_id,
             inbound.text,
-            principal=_principal_for(inbound.channel, inbound.sender_id or inbound.user_id),
+            source=inbound.channel,
+            principal=principal,
             inject_facts=False,
             facts_recall_allowed=False,
+        )
+        reply = format_reply(
+            reply,
+            channel=inbound.channel,
+            is_group=True,
+            im_group_max_chars=settings.im_group_reply_max_chars,
         )
         if not defer_reply_record:
             policy_engine.mark_replied(event)
@@ -434,6 +601,7 @@ def create_app(
         channel_version=settings.wechat_ilink_channel_version,
         transport=channel_transport,
     )
+
     async def _ilink_chat(inbound):
         return await _channel_message(inbound, defer_reply_record=True)
 
@@ -464,6 +632,12 @@ def create_app(
             "memory_facts": len(facts.all()),
             "active_reminders": len(scheduler.store.list()),
             "voice": {"asr_model": settings.asr_model, "tts_model": settings.tts_model},
+            "superagent": {
+                "enabled": settings.superagent_enabled,
+                "router_stats": dict(router.stats),
+                "watchdog_last_check": watchdog.last_check_at,
+                "watchdog_findings": len(watchdog.store.recent(5)),
+            },
             "conversations": len(store.list_conversations()),
             "timestamp": datetime.now().isoformat(),
         }
@@ -473,6 +647,16 @@ def create_app(
         conv_id = req.conversation_id or store.create_conversation(title=req.message[:30])
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
+        # Web 入站同样入事件总线（观测/全局摘要），执行仍走原管线以保留模型元数据
+        await event_bus.publish(
+            Trigger(
+                source="web",
+                kind="message",
+                text=req.message,
+                thread_id=conv_id,
+                meta={"explicit_request": True},
+            )
+        )
         try:
             reply, result = await _run_chat(
                 conv_id,
@@ -530,6 +714,7 @@ def create_app(
                             "scheduler": scheduler,
                             "facts": facts,
                             "principal": OWNER_PRINCIPAL,
+                            "event_bus": event_bus,
                         },
                     )
                 except LLMError as exc:
@@ -743,9 +928,7 @@ def create_app(
                 is_reply_to_bot=req.is_reply_to_bot,
                 sender_id=req.user_id or "",
             )
-            reply = await _channel_message(
-                inbound, defer_reply_record=req.defer_reply_record
-            )
+            reply = await _channel_message(inbound, defer_reply_record=req.defer_reply_record)
             state = session_of(inbound.conversation_id)
             return {
                 "channel": channel,
@@ -786,9 +969,7 @@ def create_app(
     @app.post("/webhook/{channel}/delivered", dependencies=[Depends(require_api_key)])
     async def webhook_delivered(channel: str, req: DeliveredRequest) -> dict:
         """通用 Webhook 群回复送达回执：发送成功后才计入冷却/每小时上限。"""
-        inbound = InboundMessage(
-            channel=channel, user_id="", text="", group_id=req.group_id
-        )
+        inbound = InboundMessage(channel=channel, user_id="", text="", group_id=req.group_id)
         _record_group_reply(inbound)
         return {"channel": channel, "group_id": req.group_id, "recorded": True}
 
@@ -871,9 +1052,7 @@ def create_app(
         # 入站鉴权：配置了 OneBot token 或服务密钥时，事件必须携带匹配凭据
         # （Authorization: Bearer <token> / X-API-Key / ?access_token=），
         # 防止伪造消息与发送者 ID 触发回复或冒充主人改群策略。
-        expected_tokens = [
-            t for t in (onebot_client.access_token, settings.service_api_key) if t
-        ]
+        expected_tokens = [t for t in (onebot_client.access_token, settings.service_api_key) if t]
         if expected_tokens:
             provided = ""
             auth = request.headers.get("authorization", "")
@@ -1109,6 +1288,21 @@ def create_app(
             return {"message": "已恢复默认策略", "default_mode": policy_engine.default_mode}
         raise HTTPException(status_code=404, detail="该群未配置自定义策略")
 
+    # ---------------------------------------------------------------- Super-agent v3 状态
+
+    @app.get("/superagent/status", dependencies=[Depends(require_api_key)])
+    async def superagent_status() -> dict:
+        return {"enabled": settings.superagent_enabled, **router.status()}
+
+    @app.get("/watchdog/status", dependencies=[Depends(require_api_key)])
+    async def watchdog_status() -> dict:
+        return watchdog.status()
+
+    @app.post("/watchdog/check", dependencies=[Depends(require_api_key)])
+    async def watchdog_check() -> dict:
+        findings = watchdog.check_once()
+        return {"findings": [f.to_dict() for f in findings], "total": len(findings)}
+
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
@@ -1130,6 +1324,11 @@ def create_app(
     }
     app.state.ilink = ilink_service
     app.state.policy_engine = policy_engine
+    app.state.router = router
+    app.state.event_bus = event_bus
+    app.state.worker_manager = worker_manager
+    app.state.watchdog = watchdog
+    app.state.spill_store = spill_store
 
     @app.exception_handler(Exception)
     async def unhandled(_request: Request, exc: Exception) -> StreamingResponse:
