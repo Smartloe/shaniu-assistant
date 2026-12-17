@@ -40,7 +40,7 @@ from app.channels.wechat import WeChatClient
 from app.channels.wechat_ilink import CredentialStore, ILinkClient, ILinkService
 from app.channels.wecom import WeComClient
 from app.llm import ChatResult, LLMClient, LLMError
-from app.longterm import FactStore, make_longterm_tools
+from app.longterm import OWNER_PRINCIPAL, FactStore, make_longterm_tools
 from app.memory import ConversationStore
 from app.persona import Persona, SessionState
 from app.scheduler import JobStore, Scheduler, compute_next_run, make_scheduler_tools
@@ -235,8 +235,16 @@ def create_app(
         canned = persona.handle_command(state, req.message)
         return conv_id, state, canned
 
-    def _build_messages(conv_id: str, state: SessionState, user_text: str) -> list[dict]:
-        system = persona.system_prompt(state) + facts.prompt_block()
+    def _build_messages(
+        conv_id: str,
+        state: SessionState,
+        user_text: str,
+        principal: str = OWNER_PRINCIPAL,
+        inject_facts: bool = True,
+    ) -> list[dict]:
+        # 长期事实只注入归属主体自己的；群聊不注入（回复对全群可见，防隐私外泄）
+        fact_block = facts.prompt_block(principal) if inject_facts else ""
+        system = persona.system_prompt(state) + fact_block
         messages = [{"role": "system", "content": system}]
         messages.extend(store.history(conv_id, settings.max_history_chars))
         messages.append({"role": "user", "content": user_text})
@@ -250,6 +258,8 @@ def create_app(
         model: str | None = None,
         temperature: float | None = None,
         use_tools: bool = True,
+        principal: str = OWNER_PRINCIPAL,
+        inject_facts: bool = True,
     ) -> tuple[str, ChatResult | None]:
         """共用聊天管线：说明书指令拦截 → 大模型（可带工具）→ 能量结算 → 落库。
 
@@ -261,12 +271,17 @@ def create_app(
             store.append(conv_id, "assistant", canned)
             return canned, None
         result = await llm.chat(
-            _build_messages(conv_id, state, user_text),
+            _build_messages(conv_id, state, user_text, principal, inject_facts),
             temperature=temperature if temperature is not None else settings.temperature,
             max_tokens=settings.max_tokens,
             model=model,
             tools=tools if (use_tools and settings.tools_enabled) else None,
-            tool_context={"conversation_id": conv_id, "scheduler": scheduler, "facts": facts},
+            tool_context={
+                "conversation_id": conv_id,
+                "scheduler": scheduler,
+                "facts": facts,
+                "principal": principal,
+            },
         )
         alert = persona.consume_energy(state)
         reply = result.content + (f"\n\n{alert}" if alert else "")
@@ -274,19 +289,36 @@ def create_app(
         store.append(conv_id, "assistant", reply)
         return reply, result
 
-    async def _chat_on_conv(conv_id: str, text: str) -> str:
+    async def _chat_on_conv(
+        conv_id: str,
+        text: str,
+        principal: str = OWNER_PRINCIPAL,
+        inject_facts: bool = True,
+    ) -> str:
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
         try:
-            reply, _result = await _run_chat(conv_id, state, text)
+            reply, _result = await _run_chat(
+                conv_id, state, text, principal=principal, inject_facts=inject_facts
+            )
             return reply
         except LLMError as exc:
             logger.error("渠道会话 %s 模型调用失败: %s", conv_id, exc)
             return "傻妞暂时联系不上主机，请稍后再试。"
 
+    owner_ids_map = parse_owner_ids(settings.owner_ids)
+
+    def _principal_for(channel: str, sender_id: str) -> str:
+        """渠道发送者 → 长期事实归属主体：主人归 owner，其他人按渠道+ID 隔离。"""
+        if sender_id and sender_id in owner_ids_map.get(channel, set()):
+            return OWNER_PRINCIPAL
+        return f"{channel}:{sender_id}"
+
     async def _channel_chat(channel: str, user_id: str, text: str) -> str:
         """渠道私聊入口：会话 ID 为 f"{channel}:{user_id}"。"""
-        return await _chat_on_conv(f"{channel}:{user_id}", text)
+        return await _chat_on_conv(
+            f"{channel}:{user_id}", text, principal=_principal_for(channel, user_id)
+        )
 
     # 群聊策略引擎（五种触发模式 + 频率控制 + 主人指令）
     async def _llm_judge(event: GroupEvent) -> bool:
@@ -305,7 +337,7 @@ def create_app(
     policy_engine = PolicyEngine(
         PolicyStore(settings.db_path),
         default_mode=settings.group_default_mode,
-        owner_ids=parse_owner_ids(settings.owner_ids),
+        owner_ids=owner_ids_map,
         bot_ids={
             "feishu": settings.feishu_bot_open_id,
             "qq": "qq-bot",
@@ -340,7 +372,13 @@ def create_app(
             store.append(conv_id, "user", f"[{sender_label}] {inbound.text}")
             logger.debug("群聊不回应 %s: %s", conv_id, reason)
             return None
-        reply = await _chat_on_conv(conv_id, inbound.text)
+        # 群聊：事实按发言者隔离存取，但不注入系统提示（回复对全群可见）
+        reply = await _chat_on_conv(
+            conv_id,
+            inbound.text,
+            principal=_principal_for(inbound.channel, inbound.sender_id or inbound.user_id),
+            inject_facts=False,
+        )
         policy_engine.mark_replied(event)
         return reply
 
@@ -441,6 +479,7 @@ def create_app(
                             "conversation_id": conv_id,
                             "scheduler": scheduler,
                             "facts": facts,
+                            "principal": OWNER_PRINCIPAL,
                         },
                     )
                 except LLMError as exc:
@@ -644,7 +683,12 @@ def create_app(
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
         try:
-            reply, result = await _run_chat(conv_id, state, text)
+            reply, result = await _run_chat(
+                conv_id,
+                state,
+                text,
+                principal=_principal_for(channel, req.user_id or "anonymous"),
+            )
         except LLMError as exc:
             logger.error("模型调用失败: %s", exc)
             raise HTTPException(status_code=502, detail="模型服务暂时不可用，请稍后重试") from exc
