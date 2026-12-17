@@ -1,8 +1,3 @@
-# -*- coding: utf-8 -*-
-"""
-@Author: Chenxr
-@Date:   2025/10/23 16:50
-@Last Modified by:   Chenxr
-@Last Modified time: 2025/10/23 16:50
-@Description: 
-"""
+"""华人牌2060款手机傻妞 — 智能助手服务。"""
+
+__version__ = "2.0.0"

@@ -1,10 +1,9 @@
-# Python-generated files
+.env
 __pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv
+*.pyc
+.venv/
+data/
+*wechat_ilink*.json
+.idea/
+.pytest_cache/
+.ruff_cache/

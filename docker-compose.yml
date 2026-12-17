@@ -1,0 +1,28 @@
+services:
+  shaniu:
+    build: .
+    container_name: shaniu-assistant
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+    volumes:
+      - shaniu-data:/app/data
+
+  # 可选：Telegram 渠道机器人（配置 TELEGRAM_BOT_TOKEN 后启用：docker compose --profile telegram up）
+  telegram:
+    build: .
+    container_name: shaniu-telegram
+    restart: unless-stopped
+    profiles: ["telegram"]
+    env_file:
+      - .env
+    environment:
+      SHANIU_API_BASE: http://shaniu:8000
+    command: ["python", "-m", "app.telegram_bot"]
+    depends_on:
+      - shaniu
+
+volumes:
+  shaniu-data:
