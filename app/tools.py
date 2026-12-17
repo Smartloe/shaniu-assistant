@@ -463,7 +463,46 @@ def register_async_tools(registry: ToolRegistry, runner: AsyncToolRunner) -> Non
     )
 
 
-def make_tool_result_handler(store, workers=None, deliver=None):
+class TurnGate:
+    """同一会话回合落库的串行化闸门（Codex PR #3 P2）。
+
+    异步任务可能在发起它的 _run_chat 回合落库之前完成；若结果直接追加，
+    历史按插入 ID 排序，后续请求会先看到结果、后看到它回答的问题
+    （模型调用失败时甚至只有结果没有问题）。回合进行中到达的异步结果
+    先排队，回合落库结束（end）后按到达顺序依次追加。
+    """
+
+    def __init__(self) -> None:
+        self._active: dict[str, int] = {}
+        self._pending: dict[str, list] = {}
+
+    def begin(self, conversation_id: str) -> None:
+        self._active[conversation_id] = self._active.get(conversation_id, 0) + 1
+
+    async def end(self, conversation_id: str) -> None:
+        remaining = self._active.get(conversation_id, 0) - 1
+        if remaining > 0:
+            self._active[conversation_id] = remaining
+            return
+        self._active.pop(conversation_id, None)
+        # 依次刷出排队的结果；刷出过程中新排队的（嵌套回合）一并处理
+        while self._pending.get(conversation_id) and not self._active.get(conversation_id):
+            pending = self._pending.pop(conversation_id)
+            for fn in pending:
+                try:
+                    await fn()
+                except Exception as exc:
+                    logger.warning("排队异步结果追加失败 %s: %s", conversation_id, exc)
+
+    def defer(self, conversation_id: str, fn) -> bool:
+        """回合进行中则排队并返回 True；否则返回 False，调用方立即执行。"""
+        if self._active.get(conversation_id, 0) > 0:
+            self._pending.setdefault(conversation_id, []).append(fn)
+            return True
+        return False
+
+
+def make_tool_result_handler(store, workers=None, deliver=None, gate: TurnGate | None = None):
     """异步工具结果路由处理器：把 tool_result 事件送回请求会话（Codex PR #3 P2）。
 
     归属校验：事件 meta 的 conversation_id 必须与 thread_id 一致且非空，
@@ -494,26 +533,34 @@ def make_tool_result_handler(store, workers=None, deliver=None):
                 if body
                 else f"【后台{tool_name}完成】（无结果内容）"
             )
-        try:
-            store.append(conv_id, "assistant", text)
-        except Exception as exc:
-            logger.warning("异步结果落库失败 %s: %s", conv_id, exc)
-        if workers is not None:
+        async def _deliver_result() -> None:
             try:
-                worker = workers.worker_for_thread(conv_id)
-                if worker is not None:
-                    worker.last_result = text[:500]
-                    worker.touch()
+                store.append(conv_id, "assistant", text)
             except Exception as exc:
-                logger.warning("异步结果通知 Worker 失败 %s: %s", conv_id, exc)
-        # 群聊来源只落库不主动推送：群会话 ID 与私聊同为 channel:<id>，
-        # 靠 meta.is_group 区分，避免把群 ID 当私聊 open_id/user_id 误发
-        # （Codex PR #3 P2）；私聊才经原渠道送达。
-        if deliver is not None and not meta.get("is_group"):
-            try:
-                await deliver(conv_id, text)
-            except Exception as exc:
-                logger.warning("异步结果渠道送达失败 %s: %s", conv_id, exc)
+                logger.warning("异步结果落库失败 %s: %s", conv_id, exc)
+            if workers is not None:
+                try:
+                    worker = workers.worker_for_thread(conv_id)
+                    if worker is not None:
+                        worker.last_result = text[:500]
+                        worker.touch()
+                except Exception as exc:
+                    logger.warning("异步结果通知 Worker 失败 %s: %s", conv_id, exc)
+            # 群聊来源只落库不主动推送：群会话 ID 与私聊同为 channel:<id>，
+            # 靠 meta.is_group 区分，避免把群 ID 当私聊 open_id/user_id 误发
+            # （Codex PR #3 P2）；私聊才经原渠道送达。
+            if deliver is not None and not meta.get("is_group"):
+                try:
+                    await deliver(conv_id, text)
+                except Exception as exc:
+                    logger.warning("异步结果渠道送达失败 %s: %s", conv_id, exc)
+
+        # 发起回合尚未落库时排队，保证历史顺序为 问题→回复→异步结果
+        # （Codex PR #3 P2）；无回合进行中则立即追加。
+        if gate is not None and gate.defer(conv_id, _deliver_result):
+            logger.debug("异步结果排队等待回合落库 %s: %s", conv_id, meta.get("task_id"))
+            return
+        await _deliver_result()
 
     return _handle
 
@@ -525,6 +572,15 @@ def make_read_spill_tool(spills) -> Tool:
         spill_id = str(args.get("spill_id", "")).strip()
         record = spills.read(spill_id)
         if record is None:
+            return f"找不到溢出内容 {spill_id}。"
+        # 归属校验：存档绑了会话/主体时，调用方必须一致，防跨会话读他人
+        # 长消息存档（Codex PR #3 P2）；无归属的旧存档保持兼容可读。
+        ctx = args.get("_context") or {}
+        owner_conv = record.get("conversation_id") or ""
+        owner_principal = record.get("principal") or ""
+        if owner_conv and str(ctx.get("conversation_id", "") or "") != owner_conv:
+            return f"找不到溢出内容 {spill_id}。"
+        if owner_principal and str(ctx.get("principal", "") or "") != owner_principal:
             return f"找不到溢出内容 {spill_id}。"
         related = record.get("related_ids") or []
         suffix = f"\n（关联对象：{', '.join(related)}）" if related else ""

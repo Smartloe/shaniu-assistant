@@ -89,9 +89,10 @@ class Router:
     # read_spill 工具是否对模型可用：不可用（TOOLS_ENABLED=false 或无注册表）时
     # 不做 Spill 替换，保留全文传递，避免模型只能按摘要前缀回答（Codex PR #3 P2）。
     spill_reader_available: bool = True
-    # 全局摘要按归属主体分开记：(principal, line)，注入时只给同一主体，
-    # 保持与长期事实一致的 principal 隔离口径。
-    global_digest: list[tuple[str, str]] = field(default_factory=list)
+    # 全局摘要按归属主体分开记：(principal, conversation_id, line)，注入时
+    # 只给同一主体（与长期事实一致的 principal 隔离口径）；带 conversation_id
+    # 是为了删会话时能同步清掉该会话的摘要条目（Codex PR #3 P2）。
+    global_digest: list[tuple[str, str, str]] = field(default_factory=list)
     digest_limit: int = 50
     stats: dict = field(
         default_factory=lambda: {
@@ -103,10 +104,25 @@ class Router:
         }
     )
 
-    def _remember(self, line: str, principal: str = "owner") -> None:
-        self.global_digest.append((principal, line))
+    def _remember(
+        self, line: str, principal: str = "owner", conversation_id: str = ""
+    ) -> None:
+        self.global_digest.append((principal, conversation_id, line))
         if len(self.global_digest) > self.digest_limit:
             self.global_digest = self.global_digest[-self.digest_limit :]
+
+    def forget_conversation(self, conversation_id: str) -> int:
+        """删会话时同步清掉 digest 中该会话的摘要条目，返回清除条数。
+
+        否则已删会话的消息/回复摘要会继续经 global_context 注入后续请求
+        （Codex PR #3 P2）。"""
+        if not conversation_id:
+            return 0
+        before = len(self.global_digest)
+        self.global_digest = [
+            entry for entry in self.global_digest if entry[1] != conversation_id
+        ]
+        return before - len(self.global_digest)
 
     def global_context(self, principal: str = "owner", max_chars: int = 2000) -> str:
         """Router 全局上下文：只注入 ID + 摘要（Inline），长内容经 Spill 引用展开。
@@ -114,7 +130,9 @@ class Router:
         按归属主体过滤：只返回同一 principal 的摘要行（与长期事实同一隔离口径），
         避免把他人的会话摘要带进当前模型上下文。总长超上限时丢弃最旧的行。
         """
-        lines = [line for owner, line in self.global_digest if owner == principal][-20:]
+        lines = [
+            line for owner, _conv, line in self.global_digest if owner == principal
+        ][-20:]
         if not lines:
             return ""
         header = "【全局近况（Router 跨任务摘要）】"
@@ -155,7 +173,11 @@ class Router:
         ):
             if self.spill_reader_available:
                 inline, spill_id = self.spills.inline_or_spill(
-                    text, self.spill_budget_chars, related_ids=[trigger.id]
+                    text,
+                    self.spill_budget_chars,
+                    related_ids=[trigger.id],
+                    conversation_id=conversation_id,
+                    principal=principal,
                 )
                 trigger.meta["inline_text"] = inline
                 trigger.meta["spill_id"] = spill_id
@@ -172,21 +194,29 @@ class Router:
             self.stats["thread_direct_pass"] += 1
             reply = await self.workers.run(worker, text, worker_fn)
             self._remember(
-                f"{trigger.inline()} -> worker {worker.id} :: {summarize(reply)}", principal
+                f"{trigger.inline()} -> worker {worker.id} :: {summarize(reply)}",
+                principal,
+                conversation_id,
             )
             return reply
 
         if not is_complex(text, self.simple_max_chars):
             self.stats["direct_replies"] += 1
             reply = await direct_fn(conversation_id, text)
-            self._remember(f"{trigger.inline()} -> direct :: {summarize(reply)}", principal)
+            self._remember(
+                f"{trigger.inline()} -> direct :: {summarize(reply)}",
+                principal,
+                conversation_id,
+            )
             return reply
 
         self.stats["worker_dispatches"] += 1
         worker = self.workers.create(trigger.thread_id, conversation_id, principal)
         reply = await self.workers.run(worker, text, worker_fn)
         self._remember(
-            f"{trigger.inline()} -> worker {worker.id} :: {summarize(reply)}", principal
+            f"{trigger.inline()} -> worker {worker.id} :: {summarize(reply)}",
+            principal,
+            conversation_id,
         )
         return reply
 

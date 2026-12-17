@@ -51,6 +51,7 @@ from app.settings import Settings, load_settings
 from app.skills import load_skills
 from app.tools import (
     ToolRegistry,
+    TurnGate,
     default_registry,
     make_read_spill_tool,
     make_tool_result_handler,
@@ -151,6 +152,8 @@ def create_app(
 
     # Super-agent v3：事件总线 + Spill 存储 + Worker 管理 + Router + Watchdog
     spill_store = SpillStore(settings.db_path)
+    # 回合落库串行化：异步结果等发起回合落库后再追加，保历史顺序
+    turn_gate = TurnGate()
     event_bus = EventBus(rules=FastPathRules(accept_sources={"web", "scheduler"}))
     worker_manager = WorkerManager(settings.db_path)
     router = Router(
@@ -360,6 +363,20 @@ def create_app(
         return messages
 
     async def _run_chat(
+        conv_id: str,
+        state: SessionState,
+        user_text: str,
+        **kwargs,
+    ) -> tuple[str, ChatResult | None]:
+        # 回合闸门：本回合落库完成前，异步工具结果只排队不追加，
+        # 保证历史顺序为 问题→回复→异步结果（Codex PR #3 P2）。
+        turn_gate.begin(conv_id)
+        try:
+            return await _run_chat_turn(conv_id, state, user_text, **kwargs)
+        finally:
+            await turn_gate.end(conv_id)
+
+    async def _run_chat_turn(
         conv_id: str,
         state: SessionState,
         user_text: str,
@@ -646,17 +663,39 @@ def create_app(
                 store.append(conv_id, "user", f"[{sender_label}] {inbound.text}")
                 logger.debug("投机草稿未达门槛，静默丢弃 %s score=%.2f", conv_id, score)
                 return None
-            reply = format_reply(
-                draft,
-                channel=inbound.channel,
-                is_group=True,
-                im_group_max_chars=settings.im_group_reply_max_chars,
-            )
             # 草稿被接受交付后与普通群回复同口径扣能量（含低能量警报）；
             # 未交付的草稿在上面已静默丢弃，不扣（Codex PR #3 P2）。
             alert = persona.consume_energy(session_of(conv_id))
-            if alert:
-                reply += f"\n\n{alert}"
+            # 警报计入群聊字数上限：先给警报留预算再截断草稿，最终发出
+            # 文本不超 IM_GROUP_REPLY_MAX_CHARS 且警报完整保留
+            # （Codex PR #3 P2）。
+            cap = settings.im_group_reply_max_chars
+            if alert and cap > 0:
+                budget = cap - len(alert) - 2
+                if budget > 0:
+                    reply = (
+                        format_reply(
+                            draft,
+                            channel=inbound.channel,
+                            is_group=True,
+                            im_group_max_chars=budget,
+                        )[:budget]
+                        + f"\n\n{alert}"
+                    )
+                else:
+                    reply = format_reply(
+                        alert,
+                        channel=inbound.channel,
+                        is_group=True,
+                        im_group_max_chars=cap,
+                    )[:cap]
+            else:
+                reply = format_reply(
+                    draft + (f"\n\n{alert}" if alert else ""),
+                    channel=inbound.channel,
+                    is_group=True,
+                    im_group_max_chars=cap,
+                )
             store.append(conv_id, "user", inbound.text)
             store.append(conv_id, "assistant", reply)
             if not defer_reply_record:
@@ -718,7 +757,9 @@ def create_app(
     # 异步工具结果路由：tool_result 事件 → 落库请求会话 + 通知 Worker + 渠道送达，
     # 不再只是事件总线上的遥测（Codex PR #3 P2）。
     event_bus.subscribe(
-        make_tool_result_handler(store, workers=worker_manager, deliver=_deliver_async_result)
+        make_tool_result_handler(
+            store, workers=worker_manager, deliver=_deliver_async_result, gate=turn_gate
+        )
     )
 
     @app.get("/health")
@@ -971,6 +1012,10 @@ def create_app(
     async def delete_conversation(conversation_id: str) -> dict:
         sessions.pop(conversation_id, None)
         if store.delete_conversation(conversation_id):
+            # 同步清理该会话的 Spill 存档与 Router 全局摘要条目，避免已删
+            # 会话的长消息全文/摘要残留并继续注入后续上下文（Codex PR #3 P2）
+            spill_store.delete_for_conversation(conversation_id)
+            router.forget_conversation(conversation_id)
             return {"message": f"对话 {conversation_id} 已删除"}
         raise HTTPException(status_code=404, detail="对话不存在")
 

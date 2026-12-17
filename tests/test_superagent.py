@@ -17,6 +17,7 @@ from app.tools import (
     AsyncToolRunner,
     Tool,
     ToolRegistry,
+    TurnGate,
     default_registry,
     make_read_spill_tool,
     make_tool_result_handler,
@@ -692,7 +693,7 @@ def test_channel_boot_password_authenticates_without_leaking(tmp_path):
     history = store.history("qq:u1")
     assert all(password not in m["content"] for m in history)
     router = client.app.state.router
-    assert all(password not in line for _p, line in router.global_digest)
+    assert all(password not in line for _p, _c, line in router.global_digest)
     assert all(password not in t.text for t in client.app.state.event_bus.recent(20))
     assert all(
         password not in str(m) for call in llm.calls for m in call
@@ -782,7 +783,7 @@ def test_wrong_password_attempt_while_awaiting_is_redacted_everywhere(tmp_path):
     assert all(wrong_attempt not in m["content"] for m in history)
     assert any("开机密码已隐藏" in m["content"] for m in history)
     router = client.app.state.router
-    assert all(wrong_attempt not in line for _p, line in router.global_digest)
+    assert all(wrong_attempt not in line for _p, _c, line in router.global_digest)
     assert all(wrong_attempt not in t.text for t in client.app.state.event_bus.recent(20))
 
     # 之后重新开机并输对，仍能认证成功（认证校验用原文）
@@ -831,3 +832,146 @@ def test_group_truncated_reply_persisted_as_sent(tmp_path):
     assistant_msgs = [m["content"] for m in history if m["role"] == "assistant"]
     assert assistant_msgs and assistant_msgs[-1] == sent
     assert all(tail_marker not in m["content"] for m in history)
+
+
+# ---------------------------------------------------------------- Codex PR #3 第五轮 P2 回归
+
+
+def test_async_result_queued_until_turn_persisted(tmp_path):
+    """异步结果在发起回合落库前完成时排队，历史顺序为 问题→回复→结果。"""
+    store = ConversationStore(str(tmp_path / "c.db"))
+    store.ensure_conversation("conv-a")
+    gate = TurnGate()
+    bus = EventBus()
+    bus.subscribe(make_tool_result_handler(store, gate=gate))
+    trigger = Trigger(
+        source="tool",
+        kind="tool_result",
+        text="搜索到的答案",
+        thread_id="conv-a",
+        meta={
+            "task_id": "task-1",
+            "tool_name": "web_search",
+            "status": "done",
+            "conversation_id": "conv-a",
+            "principal": "owner",
+        },
+    )
+
+    async def scenario():
+        gate.begin("conv-a")  # 发起回合进行中，尚未落库
+        await bus.publish(trigger)
+        # 结果已到达但不得抢在问题/回复之前落库
+        assert store.history("conv-a") == []
+        store.append("conv-a", "user", "帮我搜一下")
+        store.append("conv-a", "assistant", "好的，后台搜索中。")
+        await gate.end("conv-a")
+
+    run(scenario())
+    history = store.history("conv-a")
+    assert [m["role"] for m in history] == ["user", "assistant", "assistant"]
+    assert "搜索到的答案" in history[-1]["content"]
+
+
+def test_spill_bound_to_conversation_and_purged_on_delete(tmp_path):
+    """Spill 存档绑会话/主体：跨会话读不到，删会话时同步清理。"""
+    spills = SpillStore(str(tmp_path / "s.db"))
+    spill_id = spills.spill(
+        "某人的长消息全文", conversation_id="qq:u1", principal="qq:u1"
+    )
+    tool = make_read_spill_tool(spills)
+    # 本会话可读
+    ok = run(
+        tool.func(
+            {
+                "spill_id": spill_id,
+                "_context": {"conversation_id": "qq:u1", "principal": "qq:u1"},
+            }
+        )
+    )
+    assert "某人的长消息全文" in ok
+    # 跨会话/跨主体读不到
+    denied = run(
+        tool.func(
+            {
+                "spill_id": spill_id,
+                "_context": {"conversation_id": "qq:u2", "principal": "qq:u2"},
+            }
+        )
+    )
+    assert "某人的长消息全文" not in denied
+    # 删会话清理存档
+    assert spills.delete_for_conversation("qq:u1") == 1
+    assert spills.read(spill_id) is None
+
+
+def test_delete_conversation_purges_spill_and_router_digest(tmp_path):
+    """DELETE 会话后 Spill 全文与 Router 摘要都不残留。"""
+    client = make_client(tmp_path)
+    long_text = "请分析这段很长的材料：" + "内容" * 400
+    r = client.post("/webhook/qq", json={"message": long_text, "user_id": "u-del"})
+    assert r.status_code == 200
+    app = client.app
+    router = app.state.router
+    spill_store = app.state.spill_store
+    assert any(conv == "qq:u-del" for _p, conv, _line in router.global_digest)
+    # 存档确实绑了该会话
+    assert spill_store.delete_for_conversation("qq:nobody") == 0
+
+    r2 = client.delete("/conversations/qq:u-del")
+    assert r2.status_code == 200
+    assert all(conv != "qq:u-del" for _p, conv, _line in router.global_digest)
+    # 该会话的 Spill 已被删（再删为 0 条）
+    assert spill_store.delete_for_conversation("qq:u-del") == 0
+    # 摘要不再注入后续上下文
+    assert "qq:u-del" not in router.global_context("qq:u-del")
+
+
+def test_router_forget_conversation_clears_digest(tmp_path):
+    router, _workers = make_router(tmp_path)
+    router._remember("会话A的摘要", "owner", "conv-a")
+    router._remember("会话B的摘要", "owner", "conv-b")
+    assert router.forget_conversation("conv-a") == 1
+    ctx = router.global_context("owner")
+    assert "会话A的摘要" not in ctx and "会话B的摘要" in ctx
+
+
+def test_speculative_group_reply_with_alert_within_cap(tmp_path):
+    """投机群回复追加低能量警报后仍不超字数上限，警报完整保留。"""
+    cap = 80
+    settings = Settings(
+        openai_api_key="test",
+        boot_password="",
+        db_path=str(tmp_path / "api.db"),
+        im_group_reply_max_chars=cap,
+        _env_file=None,
+    )
+    store = ConversationStore(settings.db_path)
+    llm = RecordingLLM(content="这是一段很长的投机草稿内容，需要被截断处理。" * 10)
+    client = TestClient(create_app(settings, llm, store))
+    client.put(
+        "/channels/qq/groups/g-cap/policy",
+        json={
+            "mode": "proactive",
+            "proactive_threshold": 0.5,
+            "cooldown_seconds": 0,
+            "max_replies_per_hour": 1000,
+        },
+    )
+    last = None
+    # 每条交付扣 2 点能量，40 条后能量 20 触发低能量警报
+    for _ in range(41):
+        r = client.post(
+            "/webhook/qq",
+            json={
+                "message": "这是什么情况？谁知道怎么办？",
+                "user_id": "u9",
+                "is_group": True,
+                "group_id": "g-cap",
+            },
+        )
+        assert r.status_code == 200
+        last = r.json()
+        assert last["skipped"] is False
+        assert len(last["response"]) <= cap
+    assert "警报警报" in last["response"]

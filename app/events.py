@@ -168,23 +168,45 @@ class SpillStore:
                     content TEXT NOT NULL,
                     summary TEXT NOT NULL,
                     related_ids TEXT NOT NULL DEFAULT '[]',
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    principal TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            # 旧库迁移：补归属列（Codex PR #3 P2：Spill 须绑会话以便删除清理）
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(spills)")}
+            if "conversation_id" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE spills ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "principal" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE spills ADD COLUMN principal TEXT NOT NULL DEFAULT ''"
+                )
 
-    def spill(self, content: str, related_ids: list[str] | None = None) -> str:
+    def spill(
+        self,
+        content: str,
+        related_ids: list[str] | None = None,
+        *,
+        conversation_id: str = "",
+        principal: str = "",
+    ) -> str:
         spill_id = new_id("spill")
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT INTO spills (id, content, summary, related_ids, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO spills"
+                " (id, content, summary, related_ids, created_at, conversation_id, principal)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     spill_id,
                     content,
                     summarize(content),
                     json.dumps(related_ids or []),
                     time.time(),
+                    conversation_id,
+                    principal,
                 ),
             )
         return spill_id
@@ -192,7 +214,8 @@ class SpillStore:
     def read(self, spill_id: str) -> dict | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, content, summary, related_ids FROM spills WHERE id = ?",
+                "SELECT id, content, summary, related_ids, conversation_id, principal"
+                " FROM spills WHERE id = ?",
                 (spill_id,),
             ).fetchone()
         if row is None:
@@ -202,15 +225,35 @@ class SpillStore:
             "content": row[1],
             "summary": row[2],
             "related_ids": json.loads(row[3] or "[]"),
+            "conversation_id": row[4] or "",
+            "principal": row[5] or "",
         }
 
+    def delete_for_conversation(self, conversation_id: str) -> int:
+        """删除某会话的全部 Spill 存档，返回删除条数（删会话时同步清理）。"""
+        if not conversation_id:
+            return 0
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM spills WHERE conversation_id = ?", (conversation_id,)
+            )
+            return cur.rowcount
+
     def inline_or_spill(
-        self, text: str, budget_chars: int, related_ids: list[str] | None = None
+        self,
+        text: str,
+        budget_chars: int,
+        related_ids: list[str] | None = None,
+        *,
+        conversation_id: str = "",
+        principal: str = "",
     ) -> tuple[str, str | None]:
         """文本在预算内直接内联；超预算则 Spill，返回 (摘要+引用, spill_id)。"""
         if len(text) <= budget_chars:
             return text, None
-        spill_id = self.spill(text, related_ids)
+        spill_id = self.spill(
+            text, related_ids, conversation_id=conversation_id, principal=principal
+        )
         related = f" related={','.join(related_ids)}" if related_ids else ""
         inline = (
             f"{summarize(text, budget_chars)} [全文已溢出，用 read_spill({spill_id}) 展开{related}]"
