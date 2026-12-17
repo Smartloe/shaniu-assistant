@@ -201,14 +201,16 @@ def test_async_tool_start_result_and_stop():
 
     async def scenario():
         started = await runner.start(registry, "slow", {})
-        assert started.startswith("Started: task_id=task-1")
-        assert "仍在执行" in runner.result("task-1")
+        task_id = started.split("task_id=")[1].split("（")[0]
+        assert task_id.startswith("task-") and len(task_id) > 20  # uuid，不可猜测
+        assert "仍在执行" in runner.result(task_id)
         await asyncio.sleep(0.12)
-        assert runner.result("task-1") == "slow-done"
+        assert runner.result(task_id) == "slow-done"
         started2 = await runner.start(registry, "slow", {})
-        assert "已停止" in runner.stop("task-2")
+        task_id2 = started2.split("task_id=")[1].split("（")[0]
+        assert "已停止" in runner.stop(task_id2)
         await asyncio.sleep(0.02)
-        assert runner.tasks["task-2"].status == "stopped"
+        assert runner.tasks[task_id2].status == "stopped"
         return started2
 
     run(scenario())
@@ -320,7 +322,7 @@ def test_channel_chat_goes_through_router(tmp_path):
     )
     assert r.status_code == 200
     status = client.get("/superagent/status").json()
-    # webhook 私聊走原管线；经渠道私聊路径验证 Router 统计在渠道群聊下增长
+    # webhook 私聊经 Router 分派；群聊同样增长 routed 统计
     r2 = client.post(
         "/webhook/qq",
         json={
@@ -354,3 +356,80 @@ def test_group_proactive_speculative_delivers_when_worthy(tmp_path):
     assert r.status_code == 200
     assert r.json()["skipped"] is False
     assert "希瑞哥哥" in r.json()["response"]
+
+
+# ---------------------------------------------------------------- Codex PR #3 P2 回归
+
+
+def test_router_spilled_long_message_passes_inline_not_original(tmp_path):
+    router, _workers = make_router(tmp_path)
+    router.spill_budget_chars = 100
+    seen = []
+
+    async def direct(cid, text):
+        seen.append(text)
+        return "direct"
+
+    async def worker_fn(w, text):
+        seen.append(text)
+        return "worker"
+
+    long_text = "长" * 500
+    trigger = Trigger(source="web", kind="message", text=long_text, thread_id="c-long")
+    reply = run(
+        router.dispatch(trigger, conversation_id="c-long", direct_fn=direct, worker_fn=worker_fn)
+    )
+    assert reply == "worker"
+    assert seen and long_text not in seen[0]
+    assert "read_spill(" in seen[0] and trigger.meta["spill_id"] in seen[0]
+    # 原文可经 spill 展开
+    assert router.spills.read(trigger.meta["spill_id"])["content"] == long_text
+
+
+def test_async_search_tasks_scoped_to_conversation():
+    registry = ToolRegistry()
+
+    async def slow(args):
+        await asyncio.sleep(0.05)
+        return "secret-result"
+
+    registry.register(
+        Tool(
+            name="slow",
+            description="慢工具",
+            parameters={"type": "object", "properties": {}},
+            func=slow,
+        )
+    )
+    runner = AsyncToolRunner()
+    owner = {"conversation_id": "conv-a", "principal": "owner"}
+    other = {"conversation_id": "conv-b", "principal": "qq:2"}
+
+    async def scenario():
+        started = await runner.start(registry, "slow", {}, owner)
+        task_id = started.split("task_id=")[1].split("（")[0]
+        # 他人会话查/停都视为不存在，且不能停掉任务
+        assert "不存在" in runner.result(task_id, other)
+        assert "不存在" in runner.stop(task_id, other)
+        assert "不存在" in runner.result(task_id)  # 无 context 同样拒绝
+        await asyncio.sleep(0.12)
+        assert runner.result(task_id, owner) == "secret-result"
+
+    run(scenario())
+
+
+def test_telegram_private_webhook_goes_through_router(tmp_path):
+    client = make_client(tmp_path)
+    before = client.get("/superagent/status").json()["stats"]["routed"]
+    r = client.post(
+        "/webhook/telegram",
+        json={
+            "message": "请帮我分析一下这个问题为什么会出现，并给出完整的处理方案说明",
+            "user_id": "tg1",
+        },
+    )
+    assert r.status_code == 200
+    assert r.json()["conversation_id"] == "telegram:tg1"
+    after = client.get("/superagent/status").json()["stats"]
+    assert after["routed"] == before + 1
+    assert after["worker_dispatches"] >= 1

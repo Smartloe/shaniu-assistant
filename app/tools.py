@@ -13,6 +13,7 @@ import logging
 import math
 import re
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -306,6 +307,8 @@ class AsyncTask:
     tool_name: str
     status: str = "running"  # running / done / stopped / failed
     result: str = ""
+    conversation_id: str = ""  # 归属会话，stop/result 校验用
+    principal: str = ""
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
 
@@ -317,7 +320,6 @@ class AsyncToolRunner:
     def __init__(self) -> None:
         self.tasks: dict[str, AsyncTask] = {}
         self._handles: dict[str, asyncio.Task] = {}
-        self._counter = 0
 
     async def start(
         self,
@@ -326,9 +328,14 @@ class AsyncToolRunner:
         arguments: str | dict,
         context: dict | None = None,
     ) -> str:
-        self._counter += 1
-        task_id = f"task-{self._counter}"
-        record = AsyncTask(task_id=task_id, tool_name=tool_name)
+        task_id = f"task-{uuid.uuid4().hex}"
+        ctx = context or {}
+        record = AsyncTask(
+            task_id=task_id,
+            tool_name=tool_name,
+            conversation_id=str(ctx.get("conversation_id", "") or ""),
+            principal=str(ctx.get("principal", "") or ""),
+        )
         self.tasks[task_id] = record
 
         async def _run() -> None:
@@ -360,9 +367,22 @@ class AsyncToolRunner:
         self._handles[task_id] = asyncio.create_task(_run())
         return f"Started: task_id={task_id}（{tool_name} 已在后台执行，用 async_result 查询结果）"
 
-    def stop(self, task_id: str) -> str:
-        handle = self._handles.get(task_id)
+    def _owned(self, task_id: str, context: dict | None) -> AsyncTask | None:
+        """归属校验：任务绑定会话/主体时，调用方必须一致，否则视为不存在。"""
         record = self.tasks.get(task_id)
+        if record is None:
+            return None
+        ctx = context or {}
+        caller_conv = str(ctx.get("conversation_id", "") or "")
+        if record.conversation_id and caller_conv != record.conversation_id:
+            return None
+        if record.principal and str(ctx.get("principal", "") or "") != record.principal:
+            return None
+        return record
+
+    def stop(self, task_id: str, context: dict | None = None) -> str:
+        handle = self._handles.get(task_id)
+        record = self._owned(task_id, context)
         if record is None or handle is None:
             return f"任务 {task_id} 不存在。"
         if handle.done():
@@ -371,8 +391,8 @@ class AsyncToolRunner:
         record.status = "stopped"
         return f"已停止任务 {task_id}。"
 
-    def result(self, task_id: str) -> str:
-        record = self.tasks.get(task_id)
+    def result(self, task_id: str, context: dict | None = None) -> str:
+        record = self._owned(task_id, context)
         if record is None:
             return f"任务 {task_id} 不存在。"
         if record.status == "running":
@@ -389,10 +409,10 @@ def register_async_tools(registry: ToolRegistry, runner: AsyncToolRunner) -> Non
         )
 
     async def _search_stop(args: dict) -> str:
-        return runner.stop(str(args.get("task_id", "")))
+        return runner.stop(str(args.get("task_id", "")), args.get("_context"))
 
     async def _search_result(args: dict) -> str:
-        return runner.result(str(args.get("task_id", "")))
+        return runner.result(str(args.get("task_id", "")), args.get("_context"))
 
     registry.register(
         Tool(

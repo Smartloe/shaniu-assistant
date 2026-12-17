@@ -378,6 +378,7 @@ def create_app(
         principal: str = OWNER_PRINCIPAL,
         inject_facts: bool = True,
         facts_recall_allowed: bool = True,
+        result_sink: dict | None = None,
     ) -> str:
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
@@ -390,8 +391,12 @@ def create_app(
                 inject_facts=inject_facts,
                 facts_recall_allowed=facts_recall_allowed,
             )
+            if result_sink is not None:
+                result_sink["result"] = _result
             return reply
         except LLMError as exc:
+            if result_sink is not None:
+                result_sink["error"] = exc
             logger.error("渠道会话 %s 模型调用失败: %s", conv_id, exc)
             return "傻妞暂时联系不上主机，请稍后再试。"
 
@@ -411,6 +416,7 @@ def create_app(
         principal: str = OWNER_PRINCIPAL,
         inject_facts: bool = True,
         facts_recall_allowed: bool = True,
+        result_sink: dict | None = None,
     ) -> str:
         """Super-agent 入站：事件入总线 → Router 分派（直回/Worker/Thread 直通）。
 
@@ -424,6 +430,7 @@ def create_app(
                 principal=principal,
                 inject_facts=inject_facts,
                 facts_recall_allowed=facts_recall_allowed,
+                result_sink=result_sink,
             )
         trigger = Trigger(
             source=source,
@@ -440,6 +447,7 @@ def create_app(
                 principal=principal,
                 inject_facts=inject_facts,
                 facts_recall_allowed=facts_recall_allowed,
+                result_sink=result_sink,
             )
 
         async def _worker(_worker_session, t: str) -> str:
@@ -449,6 +457,7 @@ def create_app(
                 principal=principal,
                 inject_facts=inject_facts,
                 facts_recall_allowed=facts_recall_allowed,
+                result_sink=result_sink,
             )
 
         try:
@@ -944,18 +953,40 @@ def create_app(
         conv_id = req.conversation_id or f"{channel}:{req.user_id or 'anonymous'}"
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
-        try:
-            reply, result = await _run_chat(
+        principal = _principal_for(channel, req.user_id or "anonymous")
+        if settings.superagent_enabled:
+            # 私聊（含 Telegram）统一经 Router 分派（Codex PR #3 P2）；
+            # result_sink 带回模型结果以保留 tools_used / 502 语义。
+            sink: dict = {}
+            reply = await _routed_chat(
                 conv_id,
-                state,
                 text,
-                principal=_principal_for(channel, req.user_id or "anonymous"),
-                inject_facts=not req.is_group,
-                facts_recall_allowed=not req.is_group,
+                source=channel,
+                principal=principal,
+                inject_facts=True,
+                facts_recall_allowed=True,
+                result_sink=sink,
             )
-        except LLMError as exc:
-            logger.error("模型调用失败: %s", exc)
-            raise HTTPException(status_code=502, detail="模型服务暂时不可用，请稍后重试") from exc
+            if "error" in sink:
+                raise HTTPException(
+                    status_code=502, detail="模型服务暂时不可用，请稍后重试"
+                ) from sink["error"]
+            result = sink.get("result")
+        else:
+            try:
+                reply, result = await _run_chat(
+                    conv_id,
+                    state,
+                    text,
+                    principal=principal,
+                    inject_facts=True,
+                    facts_recall_allowed=True,
+                )
+            except LLMError as exc:
+                logger.error("模型调用失败: %s", exc)
+                raise HTTPException(
+                    status_code=502, detail="模型服务暂时不可用，请稍后重试"
+                ) from exc
         return {
             "channel": channel,
             "conversation_id": conv_id,

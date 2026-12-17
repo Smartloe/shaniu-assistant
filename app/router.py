@@ -127,10 +127,14 @@ class Router:
 
         text = trigger.text
         if self.spills is not None and len(text) > self.spill_budget_chars:
-            inline, _spill_id = self.spills.inline_or_spill(
+            inline, spill_id = self.spills.inline_or_spill(
                 text, self.spill_budget_chars, related_ids=[trigger.id]
             )
             trigger.meta["inline_text"] = inline
+            trigger.meta["spill_id"] = spill_id
+            # 超预算只把摘要 + spill 引用交给模型，原文经 read_spill 按需展开，
+            # 避免长消息吃满上下文（Codex PR #3 P2）。
+            text = inline
 
         worker = self.workers.worker_for_thread(trigger.thread_id) if trigger.thread_id else None
         if worker is not None:
