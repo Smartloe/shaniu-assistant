@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -670,8 +671,12 @@ def create_app(
             return {"plain_token": data.get("plain_token", ""), "signature": signature}
         signature = request.headers.get("x-signature-ed25519", "")
         timestamp = request.headers.get("x-signature-timestamp", "")
-        if signature and not qq_ch.verify_event_signature(
-            qq_client.secret, timestamp, raw, signature
+        # 除 op=13 回调验证外，所有事件都必须带有效 Ed25519 签名与时间戳，
+        # 缺失或校验失败一律拒绝，防止伪造事件冒充主人改群策略。
+        if (
+            not signature
+            or not timestamp
+            or not qq_ch.verify_event_signature(qq_client.secret, timestamp, raw, signature)
         ):
             raise HTTPException(status_code=403, detail="QQ 事件签名校验失败")
         inbound = qq_ch.parse_qq_event(body)
@@ -688,6 +693,24 @@ def create_app(
     async def qq_onebot(request: Request) -> dict:
         if not onebot_client.configured:
             raise HTTPException(status_code=503, detail="OneBot 渠道未配置")
+        # 入站鉴权：配置了 OneBot token 或服务密钥时，事件必须携带匹配凭据
+        # （Authorization: Bearer <token> / X-API-Key / ?access_token=），
+        # 防止伪造消息与发送者 ID 触发回复或冒充主人改群策略。
+        expected_tokens = [
+            t for t in (onebot_client.access_token, settings.service_api_key) if t
+        ]
+        if expected_tokens:
+            provided = ""
+            auth = request.headers.get("authorization", "")
+            if auth.lower().startswith("bearer "):
+                provided = auth[7:].strip()
+            provided = (
+                provided
+                or request.headers.get("x-api-key", "")
+                or request.query_params.get("access_token", "")
+            )
+            if not any(hmac.compare_digest(provided, t) for t in expected_tokens):
+                raise HTTPException(status_code=403, detail="OneBot 事件鉴权失败")
         body = await request.json()
         inbound = qq_ch.parse_onebot_event(body)
         if inbound is not None:

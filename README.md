@@ -124,7 +124,7 @@ curl -X POST localhost:8000/channels/wechat/logout
 ### QQ
 
 - **官方机器人**：在 QQ 开放平台（https://q.qq.com）创建机器人应用，回调填 `https://你的域名/channels/qq/webhook`。环境变量：`QQ_BOT_APP_ID/QQ_BOT_SECRET`（Ed25519 签名由 BotSecret 派生）。
-- **OneBot v11**：个人 QQ 经 NapCat 等 OneBot 实现桥接，OneBot 上报地址填 `https://你的域名/channels/qq/onebot`，环境变量：`ONEBOT_API_BASE`（如 `http://127.0.0.1:3000`）、`ONEBOT_ACCESS_TOKEN`。
+- **OneBot v11**：个人 QQ 经 NapCat 等 OneBot 实现桥接，OneBot 上报地址填 `https://你的域名/channels/qq/onebot`，环境变量：`ONEBOT_API_BASE`（如 `http://127.0.0.1:3000`）、`ONEBOT_ACCESS_TOKEN`。设置了 `ONEBOT_ACCESS_TOKEN`（或 `SERVICE_API_KEY`）后，入站事件必须携带匹配凭据（`Authorization: Bearer <token>` / `X-API-Key` / `?access_token=`），请在 OneBot 实现里配置相同的 access_token，防止伪造事件。QQ 官方回调除 op=13 验证外一律强制 Ed25519 验签。
 
 ### 钉钉
 

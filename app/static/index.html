@@ -45,6 +45,7 @@
   <button id="bootBtn">开机</button>
   <input type="password" id="passwordInput" class="hidden" placeholder="请输入开机密码" autocomplete="off">
   <button id="passwordBtn" class="hidden">认证</button>
+  <input type="password" id="apiKeyInput" placeholder="服务密钥 SERVICE_API_KEY（部署设置了才需要填）" autocomplete="off">
   <button id="skipBtn" class="ghost">开发模式直接聊</button>
 </footer>
 
@@ -58,6 +59,21 @@
 const $ = id => document.getElementById(id);
 let conversationId = localStorage.getItem('shaniu_conv') || null;
 let booted = false;
+
+// 服务密钥：部署设置了 SERVICE_API_KEY 时，所有请求都要带 X-API-Key 头。
+// 密钥只保存在本机 sessionStorage，关掉标签页即失效。
+const apiKeyInput = $('apiKeyInput');
+apiKeyInput.value = sessionStorage.getItem('shaniu_api_key') || '';
+apiKeyInput.addEventListener('change', () => {
+  sessionStorage.setItem('shaniu_api_key', apiKeyInput.value.trim());
+});
+function apiHeaders(extra = {}) {
+  const key = (apiKeyInput.value || '').trim();
+  return key ? { ...extra, 'X-API-Key': key } : extra;
+}
+function noteAuthError() {
+  addMsg('system', '请求被拒绝（401）：请在开机栏填写正确的服务密钥 SERVICE_API_KEY 后重试。');
+}
 
 function addMsg(role, text, tools) {
   const div = document.createElement('div');
@@ -90,9 +106,10 @@ function enterChat() {
 
 async function postChat(message) {
   const res = await fetch('/chat', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', headers: apiHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ message, conversation_id: conversationId })
   });
+  if (res.status === 401) { noteAuthError(); return { response: '服务密钥不正确，请检查后重试。' }; }
   const data = await res.json();
   updateStatus(data);
   return data;
@@ -122,9 +139,15 @@ async function streamChat(message) {
   addMsg('user', message);
   const bubble = addMsg('assistant', '');
   const res = await fetch('/chat/stream', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', headers: apiHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ message, conversation_id: conversationId })
   });
+  if (!res.ok) {
+    bubble.textContent = res.status === 401
+      ? '（401：服务密钥不正确，请在开机栏填写后重试）'
+      : '（请求失败：' + res.status + '）';
+    return;
+  }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = '';
@@ -175,7 +198,8 @@ $('micBtn').onclick = async () => {
       form.append('file', blob, 'voice.webm');
       if (conversationId) form.append('conversation_id', conversationId);
       addMsg('system', '语音发送中…');
-      const res = await fetch('/voice/chat', { method: 'POST', body: form });
+      const res = await fetch('/voice/chat', { method: 'POST', headers: apiHeaders(), body: form });
+      if (res.status === 401) { noteAuthError(); return; }
       const data = await res.json();
       updateStatus(data);
       addMsg('user', '🎙 ' + (data.transcript || ''));

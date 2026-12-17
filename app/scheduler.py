@@ -10,7 +10,7 @@ import logging
 import sqlite3
 import threading
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -22,6 +22,21 @@ TZ = ZoneInfo("Asia/Shanghai")
 
 def now_local() -> datetime:
     return datetime.now(TZ)
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """把任意时区的时间统一成 UTC 时刻（无时区信息时按 Asia/Shanghai 理解）。
+
+    存储与到期比较都走 UTC，避免不同时区偏移的 ISO 文本按字典序比较出错
+    （如 02:00Z 实际等于 10:00+08:00，却会排在 09:00+08:00 之前）。
+    """
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=TZ)
+    return dt.astimezone(UTC)
+
+
+def _parse_instant(text: str) -> datetime:
+    return _as_utc(datetime.fromisoformat(text))
 
 
 class JobStore:
@@ -61,7 +76,13 @@ class JobStore:
             cur = self._conn.execute(
                 "INSERT INTO jobs (conversation_id, text, next_run, repeat, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (conversation_id, text, next_run.isoformat(), repeat, now_local().isoformat()),
+                (
+                    conversation_id,
+                    text,
+                    _as_utc(next_run).isoformat(),
+                    repeat,
+                    _as_utc(now_local()).isoformat(),
+                ),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -76,9 +97,9 @@ class JobStore:
             params.append(conversation_id)
         if conds:
             sql += " WHERE " + " AND ".join(conds)
-        sql += " ORDER BY next_run"
         with self._lock:
-            return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+            rows = [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+        return sorted(rows, key=lambda r: _parse_instant(r["next_run"]))
 
     def cancel(self, job_id: int) -> bool:
         with self._lock:
@@ -89,23 +110,24 @@ class JobStore:
             return cur.rowcount > 0
 
     def due_jobs(self, now: datetime) -> list[dict]:
+        # 按真实时刻比较到期与否：解析为带时区的 datetime 再比，
+        # 不能用 ISO 文本字典序（不同时区偏移会排错）。
+        now_utc = _as_utc(now)
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM jobs WHERE active = 1 AND next_run <= ? ORDER BY next_run",
-                (now.isoformat(),),
-            ).fetchall()
-        return [dict(r) for r in rows]
+            rows = self._conn.execute("SELECT * FROM jobs WHERE active = 1").fetchall()
+        due = [dict(r) for r in rows if _parse_instant(r["next_run"]) <= now_utc]
+        return sorted(due, key=lambda r: _parse_instant(r["next_run"]))
 
     def mark_fired(self, job: dict, now: datetime) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO reminder_events (job_id, conversation_id, text, fired_at) "
                 "VALUES (?, ?, ?, ?)",
-                (job["id"], job["conversation_id"], job["text"], now.isoformat()),
+                (job["id"], job["conversation_id"], job["text"], _as_utc(now).isoformat()),
             )
             if job["repeat"] == "daily":
-                nxt = datetime.fromisoformat(job["next_run"])
-                while nxt <= now:
+                nxt = _parse_instant(job["next_run"])
+                while nxt <= _as_utc(now):
                     nxt += timedelta(days=1)
                 self._conn.execute(
                     "UPDATE jobs SET next_run = ? WHERE id = ?", (nxt.isoformat(), job["id"])
@@ -214,7 +236,7 @@ def make_scheduler_tools(scheduler: Scheduler) -> list[Tool]:
         repeat = "daily" if str(args.get("repeat", "none")) == "daily" else "none"
         job_id = scheduler.store.add(conv_id, text, next_run, repeat)
         repeat_text = "（每日重复）" if repeat == "daily" else ""
-        when = f"{next_run:%Y年%m月%d日 %H:%M}"
+        when = f"{next_run.astimezone(TZ):%Y年%m月%d日 %H:%M}"
         return f"提醒已设置（#{job_id}）：{when} 提醒你「{text}」{repeat_text}。"
 
     async def _list_reminders(args: dict) -> str:
@@ -225,7 +247,7 @@ def make_scheduler_tools(scheduler: Scheduler) -> list[Tool]:
             return "当前没有待办提醒。"
         lines = []
         for j in jobs:
-            nxt = datetime.fromisoformat(j["next_run"])
+            nxt = _parse_instant(j["next_run"]).astimezone(TZ)
             repeat_text = "，每日重复" if j["repeat"] == "daily" else ""
             lines.append(f"- #{j['id']} {nxt:%m月%d日 %H:%M}「{j['text']}」{repeat_text}")
         return "待办提醒：\n" + "\n".join(lines)

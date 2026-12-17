@@ -183,6 +183,74 @@ def test_qq_webhook_op13(tmp_path):
     assert r.json()["signature"] == qq_ch.sign_validation("botsecret", "1700000000", "pt")
 
 
+def test_qq_webhook_requires_valid_signature(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"access_token": "t", "expires_in": 7200})
+
+    client = make_client(tmp_path, handler, qq_bot_app_id="123", qq_bot_secret="botsecret")
+    raw = json.dumps(
+        {
+            "op": 0,
+            "t": "C2C_MESSAGE_CREATE",
+            "d": {"id": "m1", "content": "你好", "author": {"user_openid": "u_open"}},
+        }
+    ).encode()
+    # 无签名头 → 拒绝（不能再跳过验签）
+    r = client.post("/channels/qq/webhook", content=raw)
+    assert r.status_code == 403
+    # 签名错误 → 拒绝
+    r = client.post(
+        "/channels/qq/webhook",
+        content=raw,
+        headers={"x-signature-ed25519": "00" * 64, "x-signature-timestamp": "1700000000"},
+    )
+    assert r.status_code == 403
+    # 有效签名 → 正常处理
+    key = Ed25519PrivateKey.from_private_bytes(qq_ch._seed_from_secret("botsecret"))
+    signature = key.sign(b"1700000000" + raw).hex()
+    r = client.post(
+        "/channels/qq/webhook",
+        content=raw,
+        headers={"x-signature-ed25519": signature, "x-signature-timestamp": "1700000000"},
+    )
+    assert r.status_code == 200
+    assert r.json() == {"op": 12}
+
+
+def test_onebot_requires_token_when_configured(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "ok"})
+
+    client = make_client(
+        tmp_path,
+        handler,
+        onebot_api_base="http://127.0.0.1:3000",
+        onebot_access_token="tok123",
+    )
+    event = {
+        "post_type": "message",
+        "message_type": "private",
+        "user_id": 777,
+        "message": "你好",
+    }
+    assert client.post("/channels/qq/onebot", json=event).status_code == 403
+    assert (
+        client.post(
+            "/channels/qq/onebot", json=event, headers={"Authorization": "Bearer wrong"}
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/channels/qq/onebot", json=event, headers={"Authorization": "Bearer tok123"}
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post("/channels/qq/onebot?access_token=tok123", json=event).status_code == 200
+    )
+
+
 def test_onebot_parse_and_flow(tmp_path):
     event = {
         "post_type": "message",

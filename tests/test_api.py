@@ -69,3 +69,15 @@ def test_stream_endpoint(tmp_path):
     client.post("/chat", json={"message": "pw123", "conversation_id": conv_id})
     r2 = client.post("/chat/stream", json={"message": "你好", "conversation_id": conv_id})
     assert "希瑞" in r2.text and '"done"' in r2.text
+
+
+def test_web_ui_sends_service_api_key():
+    # Web UI 必须能携带 SERVICE_API_KEY，否则设置服务密钥后界面全部 401
+    from pathlib import Path
+
+    html = (Path(__file__).parent.parent / "app" / "static" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    assert "apiKeyInput" in html
+    assert "X-API-Key" in html
+    assert "apiHeaders({ 'Content-Type': 'application/json' })" in html

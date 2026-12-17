@@ -24,6 +24,20 @@ def test_compute_next_run():
     assert compute_next_run(run_at="2026-12-20T08:00:00+08:00", now=now).day == 20
 
 
+def test_due_jobs_compare_instants_across_timezones(tmp_path):
+    # 02:00Z == 10:00+08:00：按文本字典序会误判为早于 09:00+08:00，必须按时刻比较
+    store = JobStore(str(tmp_path / "j.db"))
+    store.add("c1", "跨时区提醒", datetime.fromisoformat("2026-12-17T02:00:00+00:00"))
+    at_0900 = datetime(2026, 12, 17, 9, 0, tzinfo=TZ)
+    at_1000 = datetime(2026, 12, 17, 10, 0, tzinfo=TZ)
+    assert store.due_jobs(at_0900) == []
+    due = store.due_jobs(at_1000)
+    assert len(due) == 1 and due[0]["text"] == "跨时区提醒"
+    # run_at 带 Z 后缀也要落到正确的本地时刻
+    nxt = compute_next_run(run_at="2026-12-17T02:00:00+00:00", now=at_0900)
+    assert nxt.astimezone(TZ).hour == 10
+
+
 def test_job_store_and_tick_once(tmp_path):
     store = JobStore(str(tmp_path / "j.db"))
     fired = []
