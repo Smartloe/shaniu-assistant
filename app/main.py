@@ -275,6 +275,19 @@ def create_app(
         if settings.service_api_key and x_api_key != settings.service_api_key:
             raise HTTPException(status_code=401, detail="无效的访问密钥")
 
+    def _status_sensitive_allowed(x_api_key: str | None) -> bool:
+        """状态接口敏感明细的放行条件：配置了 SERVICE_API_KEY 且请求带对了。
+
+        配置了 key 时带错/不带直接 401（与其它管理端点一致）；未配置 key 时
+        只返回计数摘要，不返回 Worker 记录/Trigger 文本/findings 明细，避免
+        未认证调用方读走他人私密任务输出（Codex PR #3 P2）。
+        """
+        if settings.service_api_key:
+            if x_api_key != settings.service_api_key:
+                raise HTTPException(status_code=401, detail="无效的访问密钥")
+            return True
+        return False
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         logger.info("傻妞服务启动 v%s，服务商: %s", __version__, [p.name for p in llm.providers])
@@ -315,7 +328,11 @@ def create_app(
         was_awaiting_password = state.awaiting_password
         canned = persona.handle_command(state, req.message)
         # 开机密码尝试不落库原文，避免密码随会话历史发给模型服务商
-        stored_text = "（开机密码已隐藏）" if was_awaiting_password else req.message
+        stored_text = (
+            "（开机密码已隐藏）"
+            if was_awaiting_password or persona.is_boot_password(req.message)
+            else req.message
+        )
         return conv_id, state, canned, stored_text
 
     def _build_messages(
@@ -354,6 +371,7 @@ def create_app(
         inject_facts: bool = True,
         facts_recall_allowed: bool = True,
         global_context: str = "",
+        is_group: bool = False,
     ) -> tuple[str, ChatResult | None]:
         """共用聊天管线：说明书指令拦截 → 大模型（可带工具）→ 能量结算 → 落库。
 
@@ -367,9 +385,11 @@ def create_app(
             store.append(conv_id, "user", stored_text)
             store.append(conv_id, "assistant", canned)
             return canned, None
+        # 非等待认证时误发开机密码原文：同样打码后再进模型与历史
+        model_text = "（开机密码已隐藏）" if persona.is_boot_password(user_text) else user_text
         result = await llm.chat(
             _build_messages(
-                conv_id, state, user_text, principal, inject_facts, global_context
+                conv_id, state, model_text, principal, inject_facts, global_context
             ),
             temperature=temperature if temperature is not None else settings.temperature,
             max_tokens=settings.max_tokens,
@@ -382,11 +402,13 @@ def create_app(
                 "principal": principal,
                 "facts_recall_allowed": facts_recall_allowed,
                 "event_bus": event_bus,
+                # 异步任务来源标记：群聊结果只落库不主动推送（Codex PR #3 P2）
+                "is_group": is_group,
             },
         )
         alert = persona.consume_energy(state)
         reply = result.content + (f"\n\n{alert}" if alert else "")
-        store.append(conv_id, "user", user_text)
+        store.append(conv_id, "user", model_text)
         store.append(conv_id, "assistant", reply)
         return reply, result
 
@@ -398,6 +420,7 @@ def create_app(
         facts_recall_allowed: bool = True,
         result_sink: dict | None = None,
         global_context: str = "",
+        is_group: bool = False,
     ) -> str:
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
@@ -410,6 +433,7 @@ def create_app(
                 inject_facts=inject_facts,
                 facts_recall_allowed=facts_recall_allowed,
                 global_context=global_context,
+                is_group=is_group,
             )
             if result_sink is not None:
                 result_sink["result"] = _result
@@ -437,6 +461,7 @@ def create_app(
         inject_facts: bool = True,
         facts_recall_allowed: bool = True,
         result_sink: dict | None = None,
+        is_group: bool = False,
     ) -> str:
         """Super-agent 入站：事件入总线 → Router 分派（直回/Worker/Thread 直通）。
 
@@ -451,9 +476,13 @@ def create_app(
                 inject_facts=inject_facts,
                 facts_recall_allowed=facts_recall_allowed,
                 result_sink=result_sink,
+                is_group=is_group,
             )
-        # 开机密码尝试不进入 Trigger 摘要/全局 digest，避免密码随摘要扩散
-        trigger_text = "（开机密码已隐藏）" if persona.is_boot_password(text) else text
+        # 开机密码尝试不进入 Trigger 摘要/全局 digest，避免密码随摘要扩散；
+        # 但认证校验必须拿到原文，故经 dispatch_text 单独传给回调处理，
+        # Trigger 本身只承载打码文本（Codex PR #3 P2）。
+        is_password = persona.is_boot_password(text)
+        trigger_text = "（开机密码已隐藏）" if is_password else text
         trigger = Trigger(
             source=source,
             kind="message",
@@ -474,6 +503,7 @@ def create_app(
                 facts_recall_allowed=facts_recall_allowed,
                 result_sink=result_sink,
                 global_context=gctx,
+                is_group=is_group,
             )
 
         async def _worker(_worker_session, t: str) -> str:
@@ -485,6 +515,7 @@ def create_app(
                 facts_recall_allowed=facts_recall_allowed,
                 result_sink=result_sink,
                 global_context=gctx,
+                is_group=is_group,
             )
 
         try:
@@ -494,6 +525,7 @@ def create_app(
                 principal=principal,
                 direct_fn=_direct,
                 worker_fn=_worker,
+                dispatch_text=text if is_password else None,
             )
         except Exception as exc:
             logger.warning("Router 分派失败，回退直连管线: %s", exc)
@@ -624,6 +656,7 @@ def create_app(
             principal=principal,
             inject_facts=False,
             facts_recall_allowed=False,
+            is_group=True,
         )
         reply = format_reply(
             reply,
@@ -709,7 +742,7 @@ def create_app(
             Trigger(
                 source="web",
                 kind="message",
-                text=req.message,
+                text="（开机密码已隐藏）" if persona.is_boot_password(req.message) else req.message,
                 thread_id=conv_id,
                 meta={"explicit_request": True},
             )
@@ -1369,17 +1402,24 @@ def create_app(
 
     # ---------------------------------------------------------------- Super-agent v3 状态
 
-    @app.get("/superagent/status", dependencies=[Depends(require_api_key)])
-    async def superagent_status() -> dict:
-        return {"enabled": settings.superagent_enabled, **router.status()}
+    @app.get("/superagent/status")
+    async def superagent_status(x_api_key: str | None = Header(None)) -> dict:
+        sensitive = _status_sensitive_allowed(x_api_key)
+        return {
+            "enabled": settings.superagent_enabled,
+            **router.status(include_sensitive=sensitive),
+        }
 
-    @app.get("/watchdog/status", dependencies=[Depends(require_api_key)])
-    async def watchdog_status() -> dict:
-        return watchdog.status()
+    @app.get("/watchdog/status")
+    async def watchdog_status(x_api_key: str | None = Header(None)) -> dict:
+        return watchdog.status(include_sensitive=_status_sensitive_allowed(x_api_key))
 
-    @app.post("/watchdog/check", dependencies=[Depends(require_api_key)])
-    async def watchdog_check() -> dict:
+    @app.post("/watchdog/check")
+    async def watchdog_check(x_api_key: str | None = Header(None)) -> dict:
+        sensitive = _status_sensitive_allowed(x_api_key)
         findings = watchdog.check_once()
+        if not sensitive:
+            return {"findings": [], "total": len(findings)}
         return {"findings": [f.to_dict() for f in findings], "total": len(findings)}
 
     @app.get("/", include_in_schema=False)

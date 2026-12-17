@@ -132,16 +132,27 @@ class Router:
         principal: str = "owner",
         direct_fn: ChatFn,
         worker_fn: WorkerChatFn,
+        dispatch_text: str | None = None,
     ) -> str | None:
-        """统一入站分派：事件入总线 → Thread 直通或 Router 决策 → 统一回复。"""
+        """统一入站分派：事件入总线 → Thread 直通或 Router 决策 → 统一回复。
+
+        dispatch_text 与 trigger.text 分离：trigger 承载打码后的文本（进事件
+        总线/全局摘要），回调拿到原文做指令处理——如开机密码认证必须用原文，
+        但密码不能随 Trigger 摘要扩散（Codex PR #3 P2）。
+        """
         verdict = await self.bus.publish(trigger)
         if verdict == "ignore":
             self.stats["ignored"] += 1
             return None
         self.stats["routed"] += 1
 
-        text = trigger.text
-        if self.spills is not None and len(text) > self.spill_budget_chars:
+        text = dispatch_text if dispatch_text is not None else trigger.text
+        # dispatch_text 是敏感原文（开机密码）时不做 Spill 落库，避免秘密持久化
+        if (
+            dispatch_text is None
+            and self.spills is not None
+            and len(text) > self.spill_budget_chars
+        ):
             if self.spill_reader_available:
                 inline, spill_id = self.spills.inline_or_spill(
                     text, self.spill_budget_chars, related_ids=[trigger.id]
@@ -179,11 +190,20 @@ class Router:
         )
         return reply
 
-    def status(self) -> dict:
-        return {
+    def status(self, *, include_sensitive: bool = True) -> dict:
+        """状态快照。include_sensitive=False（未认证）时只给计数摘要，
+        不返回 Worker 记录（会话 ID/主体/结果片段）与最近 Trigger 文本，
+        避免 SERVICE_API_KEY 未配置时私密任务输出被未认证调用方读走
+        （Codex PR #3 P2）。"""
+        base = {
             "stats": dict(self.stats),
             "event_bus": dict(self.bus.stats),
             "global_digest_size": len(self.global_digest),
-            "workers": self.workers.status(),
-            "recent_triggers": [t.inline() for t in self.bus.recent(10)],
         }
+        if not include_sensitive:
+            base["workers"] = {"count": len(self.workers.workers)}
+            base["recent_triggers_count"] = len(self.bus.recent(10))
+            return base
+        base["workers"] = self.workers.status()
+        base["recent_triggers"] = [t.inline() for t in self.bus.recent(10)]
+        return base

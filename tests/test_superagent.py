@@ -632,3 +632,128 @@ def test_speculative_undelivered_draft_does_not_consume_energy(tmp_path):
     assert r.status_code == 200
     assert r.json()["skipped"] is True
     assert r.json()["energy"] == 100
+
+
+# ---------------------------------------------------------------- Codex PR #3 再复审 P2 回归
+
+
+def test_status_endpoints_require_api_key_and_redact_when_unset(tmp_path):
+    # 配置了 SERVICE_API_KEY：无 key / 错 key 一律 401，带对了才给明细
+    llm = RecordingLLM()
+    client = make_client_with(tmp_path, llm, service_api_key="svc-test-key")
+    assert client.get("/superagent/status").status_code == 401
+    assert client.get("/superagent/status", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert client.get("/watchdog/status").status_code == 401
+    assert client.post("/watchdog/check").status_code == 401
+    ok = client.get("/superagent/status", headers={"X-API-Key": "svc-test-key"})
+    assert ok.status_code == 200 and "workers" in ok.json()
+    ok2 = client.get("/watchdog/status", headers={"X-API-Key": "svc-test-key"})
+    assert ok2.status_code == 200 and "findings" in ok2.json()
+
+    # 未配置 key：只给计数摘要，Worker 记录/Trigger 文本/findings 明细不出门
+    client2 = make_client_with(tmp_path / "b", RecordingLLM())
+    r = client2.post(
+        "/webhook/qq",
+        json={"message": "请帮我分析紫色大象计划为什么会出现，并给出完整方案", "user_id": "u1"},
+    )
+    assert r.status_code == 200
+    status = client2.get("/superagent/status")
+    assert status.status_code == 200
+    body = status.json()
+    assert body["workers"] == {"count": body["workers"]["count"]}
+    assert "recent_triggers" not in body
+    assert "紫色大象计划" not in status.text
+    assert "last_result" not in status.text and "conversation_id" not in status.text
+    wd = client2.get("/watchdog/status").json()
+    assert "findings" not in wd and "findings_count" in wd
+    health = client2.get("/health")
+    assert "last_result" not in health.text and "紫色大象计划" not in health.text
+
+
+def test_channel_boot_password_authenticates_without_leaking(tmp_path):
+    password = "pw-test-9527"
+    settings = Settings(
+        openai_api_key="sk-test",
+        boot_password=password,
+        db_path=str(tmp_path / "api.db"),
+        _env_file=None,
+    )
+    store = ConversationStore(settings.db_path)
+    llm = RecordingLLM()
+    client = TestClient(create_app(settings, llm, store))
+
+    r1 = client.post("/webhook/qq", json={"message": "开机", "user_id": "u1"})
+    assert r1.status_code == 200 and "请输入开机密码" in r1.json()["response"]
+    # 渠道发正确开机密码：认证用原文，必须成功（此前被打码误伤）
+    r2 = client.post("/webhook/qq", json={"message": password, "user_id": "u1"})
+    assert r2.status_code == 200 and "认证成功" in r2.json()["response"]
+
+    # 密码不进会话历史、事件总线、全局摘要、模型上下文
+    history = store.history("qq:u1")
+    assert all(password not in m["content"] for m in history)
+    router = client.app.state.router
+    assert all(password not in line for _p, line in router.global_digest)
+    assert all(password not in t.text for t in client.app.state.event_bus.recent(20))
+    assert all(
+        password not in str(m) for call in llm.calls for m in call
+    )
+
+
+def test_group_async_result_not_pushed_private_is(tmp_path):
+    store = ConversationStore(str(tmp_path / "c.db"))
+    delivered = []
+
+    async def deliver(conv_id, text):
+        delivered.append((conv_id, text))
+
+    bus = EventBus()
+    bus.subscribe(make_tool_result_handler(store, deliver=deliver))
+    registry = ToolRegistry()
+
+    async def slow(args):
+        await asyncio.sleep(0.02)
+        return "后台答案"
+
+    registry.register(
+        Tool(
+            name="slow",
+            description="慢工具",
+            parameters={"type": "object", "properties": {}},
+            func=slow,
+        )
+    )
+    runner = AsyncToolRunner()
+
+    async def scenario():
+        # 群聊来源：会话 ID 与私聊同为 channel:<id>，靠 is_group 区分
+        await runner.start(
+            registry,
+            "slow",
+            {},
+            {
+                "conversation_id": "feishu:oc_group123",
+                "principal": "feishu:u1",
+                "is_group": True,
+                "event_bus": bus,
+            },
+        )
+        # 私聊来源：应主动推送
+        await runner.start(
+            registry,
+            "slow",
+            {},
+            {
+                "conversation_id": "feishu:ou_user456",
+                "principal": "feishu:u1",
+                "is_group": False,
+                "event_bus": bus,
+            },
+        )
+        await asyncio.sleep(0.12)
+
+    run(scenario())
+    # 群聊只落库不推送（绝不能把群 ID 当 open_id 私聊发送）
+    assert any("后台答案" in m["content"] for m in store.history("feishu:oc_group123"))
+    assert all(conv != "feishu:oc_group123" for conv, _t in delivered)
+    # 私聊正常推送
+    assert any(conv == "feishu:ou_user456" and "后台答案" in t for conv, t in delivered)

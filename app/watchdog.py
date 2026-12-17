@@ -178,13 +178,19 @@ class Watchdog:
                 pass
             self._task = None
 
-    def status(self) -> dict:
-        return {
+    def status(self, *, include_sensitive: bool = True) -> dict:
+        """状态快照。未认证（include_sensitive=False）时 findings 只给计数，
+        不返回含会话/任务细节的发现记录（Codex PR #3 P2）。"""
+        findings = self.store.recent(20)
+        base = {
             "last_check_at": self.last_check_at,
             "stale_seconds": self.stale_seconds,
             "max_failures": self.max_failures,
-            "findings": self.store.recent(20),
+            "findings_count": len(findings),
         }
+        if include_sensitive:
+            base["findings"] = findings
+        return base
 
     def close(self) -> None:
         self.store.close()

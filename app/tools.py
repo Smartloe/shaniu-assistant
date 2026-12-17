@@ -309,6 +309,7 @@ class AsyncTask:
     result: str = ""
     conversation_id: str = ""  # 归属会话，stop/result 校验用
     principal: str = ""
+    is_group: bool = False  # 来源是否群聊：群聊结果只落库不主动推送
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
 
@@ -335,6 +336,7 @@ class AsyncToolRunner:
             tool_name=tool_name,
             conversation_id=str(ctx.get("conversation_id", "") or ""),
             principal=str(ctx.get("principal", "") or ""),
+            is_group=bool(ctx.get("is_group", False)),
         )
         self.tasks[task_id] = record
 
@@ -367,6 +369,7 @@ class AsyncToolRunner:
                             # 归属随事件携带，供结果路由处理器校验后送回请求方
                             "conversation_id": record.conversation_id,
                             "principal": record.principal,
+                            "is_group": record.is_group,
                         },
                     )
                 )
@@ -503,7 +506,10 @@ def make_tool_result_handler(store, workers=None, deliver=None):
                     worker.touch()
             except Exception as exc:
                 logger.warning("异步结果通知 Worker 失败 %s: %s", conv_id, exc)
-        if deliver is not None:
+        # 群聊来源只落库不主动推送：群会话 ID 与私聊同为 channel:<id>，
+        # 靠 meta.is_group 区分，避免把群 ID 当私聊 open_id/user_id 误发
+        # （Codex PR #3 P2）；私聊才经原渠道送达。
+        if deliver is not None and not meta.get("is_group"):
             try:
                 await deliver(conv_id, text)
             except Exception as exc:
