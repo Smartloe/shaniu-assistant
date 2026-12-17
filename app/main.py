@@ -49,7 +49,12 @@ from app.router import Router, format_reply, speculative_worth_delivering
 from app.scheduler import JobStore, Scheduler, compute_next_run, make_scheduler_tools
 from app.settings import Settings, load_settings
 from app.skills import load_skills
-from app.tools import ToolRegistry, default_registry, make_read_spill_tool
+from app.tools import (
+    ToolRegistry,
+    default_registry,
+    make_read_spill_tool,
+    make_tool_result_handler,
+)
 from app.voice import AUDIO_CONTENT_TYPES, VoiceClient, VoiceError
 from app.watchdog import Watchdog
 from app.worker import WorkerManager
@@ -214,6 +219,11 @@ def create_app(
             tools.register(tool)
         tools.register(make_read_spill_tool(spill_store))
         skill_result = load_skills(skills_dir or settings.skills_dir, tools)
+    # Spill 替换的前提是模型真能调用 read_spill：工具关闭或注册表缺失时
+    # Router 保留全文传递，避免长消息被截成无法展开的摘要（Codex PR #3 P2）。
+    router.spill_reader_available = bool(
+        settings.tools_enabled and tools is not None and "read_spill" in tools.tools
+    )
 
     if voice is None:
         voice = VoiceClient(
@@ -314,10 +324,15 @@ def create_app(
         user_text: str,
         principal: str = OWNER_PRINCIPAL,
         inject_facts: bool = True,
+        global_context: str = "",
     ) -> list[dict]:
         # 长期事实只注入归属主体自己的；群聊不注入（回复对全群可见，防隐私外泄）
         fact_block = facts.prompt_block(principal) if inject_facts else ""
         system = persona.system_prompt(state) + fact_block
+        if global_context:
+            # Router 跨任务摘要（已按 principal 过滤并限长）注入系统提示，
+            # 让后续会话与 Worker 能看到全局近况（Codex PR #3 P2）。
+            system += "\n\n" + global_context
         messages = [{"role": "system", "content": system}]
         for item in store.history(conv_id, settings.max_history_chars):
             # 历史里若有旧版存下的开机密码原文，发送前打码（防旧库泄露）
@@ -338,6 +353,7 @@ def create_app(
         principal: str = OWNER_PRINCIPAL,
         inject_facts: bool = True,
         facts_recall_allowed: bool = True,
+        global_context: str = "",
     ) -> tuple[str, ChatResult | None]:
         """共用聊天管线：说明书指令拦截 → 大模型（可带工具）→ 能量结算 → 落库。
 
@@ -352,7 +368,9 @@ def create_app(
             store.append(conv_id, "assistant", canned)
             return canned, None
         result = await llm.chat(
-            _build_messages(conv_id, state, user_text, principal, inject_facts),
+            _build_messages(
+                conv_id, state, user_text, principal, inject_facts, global_context
+            ),
             temperature=temperature if temperature is not None else settings.temperature,
             max_tokens=settings.max_tokens,
             model=model,
@@ -379,6 +397,7 @@ def create_app(
         inject_facts: bool = True,
         facts_recall_allowed: bool = True,
         result_sink: dict | None = None,
+        global_context: str = "",
     ) -> str:
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
@@ -390,6 +409,7 @@ def create_app(
                 principal=principal,
                 inject_facts=inject_facts,
                 facts_recall_allowed=facts_recall_allowed,
+                global_context=global_context,
             )
             if result_sink is not None:
                 result_sink["result"] = _result
@@ -432,13 +452,18 @@ def create_app(
                 facts_recall_allowed=facts_recall_allowed,
                 result_sink=result_sink,
             )
+        # 开机密码尝试不进入 Trigger 摘要/全局 digest，避免密码随摘要扩散
+        trigger_text = "（开机密码已隐藏）" if persona.is_boot_password(text) else text
         trigger = Trigger(
             source=source,
             kind="message",
-            text=text,
+            text=trigger_text,
             thread_id=conv_id,
             meta={"explicit_request": True},
         )
+        # 全局近况只注入非群聊上下文（群回复对全群可见，与长期事实同一口径：
+        # 群聊不注入跨会话摘要，防私聊内容外泄）；digest 本身已按 principal 过滤。
+        gctx = router.global_context(principal) if inject_facts else ""
 
         async def _direct(cid: str, t: str) -> str:
             return await _chat_on_conv(
@@ -448,6 +473,7 @@ def create_app(
                 inject_facts=inject_facts,
                 facts_recall_allowed=facts_recall_allowed,
                 result_sink=result_sink,
+                global_context=gctx,
             )
 
         async def _worker(_worker_session, t: str) -> str:
@@ -458,6 +484,7 @@ def create_app(
                 inject_facts=inject_facts,
                 facts_recall_allowed=facts_recall_allowed,
                 result_sink=result_sink,
+                global_context=gctx,
             )
 
         try:
@@ -579,6 +606,11 @@ def create_app(
                 is_group=True,
                 im_group_max_chars=settings.im_group_reply_max_chars,
             )
+            # 草稿被接受交付后与普通群回复同口径扣能量（含低能量警报）；
+            # 未交付的草稿在上面已静默丢弃，不扣（Codex PR #3 P2）。
+            alert = persona.consume_energy(session_of(conv_id))
+            if alert:
+                reply += f"\n\n{alert}"
             store.append(conv_id, "user", inbound.text)
             store.append(conv_id, "assistant", reply)
             if not defer_reply_record:
@@ -618,6 +650,22 @@ def create_app(
         ilink_client, chat_fn=_ilink_chat, on_reply_delivered=_record_group_reply
     )
     ilink_holder["service"] = ilink_service
+
+    async def _deliver_async_result(conv_id: str, text: str) -> None:
+        """异步结果主动送达：仅私聊会话尝试经原渠道发送，群聊只落库防刷屏。"""
+        channel, _, user_id = conv_id.partition(":")
+        if not user_id or user_id.startswith("group:"):
+            return
+        if channel == "feishu" and feishu_client.configured:
+            await feishu_client.send_text(user_id, text, receive_id_type="open_id")
+        elif channel == "qq" and onebot_client.configured and user_id.isdigit():
+            await onebot_client.send_reply({"kind": "onebot_private", "id": user_id}, text)
+
+    # 异步工具结果路由：tool_result 事件 → 落库请求会话 + 通知 Worker + 渠道送达，
+    # 不再只是事件总线上的遥测（Codex PR #3 P2）。
+    event_bus.subscribe(
+        make_tool_result_handler(store, workers=worker_manager, deliver=_deliver_async_result)
+    )
 
     @app.get("/health")
     async def health() -> dict:

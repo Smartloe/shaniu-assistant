@@ -359,8 +359,15 @@ class AsyncToolRunner:
                         source="tool",
                         kind="tool_result",
                         text=record.result,
-                        thread_id=(context or {}).get("conversation_id", ""),
-                        meta={"task_id": task_id, "tool_name": tool_name},
+                        thread_id=record.conversation_id,
+                        meta={
+                            "task_id": task_id,
+                            "tool_name": tool_name,
+                            "status": record.status,
+                            # 归属随事件携带，供结果路由处理器校验后送回请求方
+                            "conversation_id": record.conversation_id,
+                            "principal": record.principal,
+                        },
                     )
                 )
 
@@ -451,6 +458,58 @@ def register_async_tools(registry: ToolRegistry, runner: AsyncToolRunner) -> Non
             func=_search_result,
         )
     )
+
+
+def make_tool_result_handler(store, workers=None, deliver=None):
+    """异步工具结果路由处理器：把 tool_result 事件送回请求会话（Codex PR #3 P2）。
+
+    归属校验：事件 meta 的 conversation_id 必须与 thread_id 一致且非空，
+    否则只作遥测丢弃，绝不串话。送达分三层（互不阻塞、失败降级）：
+    1. 落库到请求会话历史（assistant 角色），下次该会话发言时模型能看到结果；
+    2. 通知订阅该 Thread 的 Worker（更新 last_result 并刷新进展时间）；
+    3. deliver(conv_id, text) 可达时经原渠道主动发一条结果通知。
+    """
+
+    async def _handle(trigger) -> None:
+        if trigger.kind != "tool_result":
+            return
+        meta = trigger.meta or {}
+        conv_id = str(meta.get("conversation_id", "") or "")
+        if not conv_id or conv_id != trigger.thread_id:
+            logger.debug("tool_result 归属不完整/不一致，跳过路由: %s", meta.get("task_id"))
+            return
+        tool_name = str(meta.get("tool_name", "工具") or "工具")
+        status = str(meta.get("status", "done") or "done")
+        body = (trigger.text or "").strip()
+        if status == "stopped":
+            text = f"【异步任务已停止】{tool_name} 的后台任务已按请求停止。"
+        elif status == "failed":
+            text = f"【异步任务失败】{body or f'{tool_name} 执行失败。'}"
+        else:
+            text = (
+                f"【后台{tool_name}结果】{body}"
+                if body
+                else f"【后台{tool_name}完成】（无结果内容）"
+            )
+        try:
+            store.append(conv_id, "assistant", text)
+        except Exception as exc:
+            logger.warning("异步结果落库失败 %s: %s", conv_id, exc)
+        if workers is not None:
+            try:
+                worker = workers.worker_for_thread(conv_id)
+                if worker is not None:
+                    worker.last_result = text[:500]
+                    worker.touch()
+            except Exception as exc:
+                logger.warning("异步结果通知 Worker 失败 %s: %s", conv_id, exc)
+        if deliver is not None:
+            try:
+                await deliver(conv_id, text)
+            except Exception as exc:
+                logger.warning("异步结果渠道送达失败 %s: %s", conv_id, exc)
+
+    return _handle
 
 
 def make_read_spill_tool(spills) -> Tool:

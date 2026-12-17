@@ -13,7 +13,14 @@ from app.main import create_app
 from app.memory import ConversationStore
 from app.router import Router, format_reply, is_complex, speculative_worth_delivering
 from app.settings import Settings
-from app.tools import AsyncToolRunner, Tool, ToolRegistry, default_registry, make_read_spill_tool
+from app.tools import (
+    AsyncToolRunner,
+    Tool,
+    ToolRegistry,
+    default_registry,
+    make_read_spill_tool,
+    make_tool_result_handler,
+)
 from app.watchdog import Watchdog
 from app.worker import WorkerManager
 
@@ -356,6 +363,8 @@ def test_group_proactive_speculative_delivers_when_worthy(tmp_path):
     assert r.status_code == 200
     assert r.json()["skipped"] is False
     assert "希瑞哥哥" in r.json()["response"]
+    # 投机草稿交付后与普通回复同口径扣能量（100 - 2）
+    assert r.json()["energy"] == 98
 
 
 # ---------------------------------------------------------------- Codex PR #3 P2 回归
@@ -433,3 +442,193 @@ def test_telegram_private_webhook_goes_through_router(tmp_path):
     after = client.get("/superagent/status").json()["stats"]
     assert after["routed"] == before + 1
     assert after["worker_dispatches"] >= 1
+
+
+# ---------------------------------------------------------------- Codex PR #3 复审 P2 回归
+
+
+class RecordingLLM(StubLLM):
+    def __init__(self, content="希瑞哥哥，我在。"):
+        self.content = content
+        self.calls = []
+
+    async def chat(self, messages, **kwargs):
+        self.calls.append(messages)
+        return ChatResult(content=self.content, model="stub", provider="stub", tokens_used=7)
+
+    @property
+    def last_system(self):
+        return self.calls[-1][0]["content"]
+
+    @property
+    def last_user(self):
+        return self.calls[-1][-1]["content"]
+
+
+def make_client_with(tmp_path, llm, **settings_kwargs) -> TestClient:
+    settings = Settings(
+        openai_api_key="test-key",
+        boot_password="",
+        db_path=str(tmp_path / "api.db"),
+        _env_file=None,
+        **settings_kwargs,
+    )
+    store = ConversationStore(settings.db_path)
+    return TestClient(create_app(settings, llm, store))
+
+
+def test_router_preserves_long_message_when_no_spill_reader(tmp_path):
+    router, _workers = make_router(tmp_path)
+    router.spill_budget_chars = 100
+    router.spill_reader_available = False
+    seen = []
+
+    async def direct(cid, text):
+        seen.append(text)
+        return "direct"
+
+    async def worker_fn(w, text):
+        seen.append(text)
+        return "worker"
+
+    long_text = "长" * 500 + "尾巴标记"
+    trigger = Trigger(source="web", kind="message", text=long_text, thread_id="c-noreader")
+    reply = run(
+        router.dispatch(
+            trigger, conversation_id="c-noreader", direct_fn=direct, worker_fn=worker_fn
+        )
+    )
+    assert reply == "worker"
+    # 无 read_spill 可用时保留全文，不截断
+    assert seen[0] == long_text
+    assert trigger.meta.get("spill_skipped_no_reader") is True
+
+
+def test_tools_disabled_long_message_reaches_model_in_full(tmp_path):
+    llm = RecordingLLM()
+    client = make_client_with(tmp_path, llm, tools_enabled=False)
+    long_text = "请帮我分析：" + "细节" * 400 + "尾巴标记XYZ"
+    r = client.post("/webhook/qq", json={"message": long_text, "user_id": "u1"})
+    assert r.status_code == 200
+    assert llm.last_user == long_text
+
+
+def test_global_context_scoped_by_principal(tmp_path):
+    router, _workers = make_router(tmp_path)
+    router._remember("owner 的任务摘要", "owner")
+    router._remember("qq:2 的任务摘要", "qq:2")
+    assert "owner 的任务摘要" in router.global_context("owner")
+    assert "qq:2" not in router.global_context("owner")
+    assert "qq:2 的任务摘要" in router.global_context("qq:2")
+    # 限长：超上限时丢弃最旧行
+    for i in range(30):
+        router._remember(f"第{i}行" + "x" * 100, "owner")
+    ctx = router.global_context("owner", max_chars=500)
+    assert len(ctx) <= 500
+
+
+def test_global_context_injected_into_routed_chat(tmp_path):
+    llm = RecordingLLM()
+    client = make_client_with(tmp_path, llm)
+    r1 = client.post(
+        "/webhook/qq",
+        json={
+            "message": "请帮我分析紫色大象计划为什么会出现，并给出完整的处理方案说明",
+            "user_id": "u1",
+        },
+    )
+    assert r1.status_code == 200
+    # 同一主体后续会话：系统提示带上全局近况（含上一任务摘要）
+    r2 = client.post("/webhook/qq", json={"message": "继续说说", "user_id": "u1"})
+    assert r2.status_code == 200
+    assert "全局近况" in llm.last_system
+    assert "紫色大象计划" in llm.last_system
+    # 不同主体：看不到 u1 的摘要（principal 隔离）
+    r3 = client.post("/webhook/qq", json={"message": "继续说说", "user_id": "u2"})
+    assert r3.status_code == 200
+    assert "紫色大象计划" not in llm.last_system
+    # 群聊：不注入跨会话摘要
+    r4 = client.post(
+        "/webhook/qq",
+        json={
+            "message": "傻妞，请帮我分析一下这个问题为什么会出现，并给出完整的处理方案说明",
+            "user_id": "u1",
+            "is_group": True,
+            "group_id": "g9",
+            "mentions": ["qq-bot"],
+        },
+    )
+    assert r4.status_code == 200
+    assert "全局近况" not in llm.last_system
+
+
+def test_tool_result_routed_back_to_requester(tmp_path):
+    store = ConversationStore(str(tmp_path / "c.db"))
+    workers = WorkerManager(str(tmp_path / "c.db"))
+    worker = workers.create("conv-a", "conv-a", "owner")
+    delivered = []
+
+    async def deliver(conv_id, text):
+        delivered.append((conv_id, text))
+
+    bus = EventBus()
+    bus.subscribe(make_tool_result_handler(store, workers=workers, deliver=deliver))
+
+    registry = ToolRegistry()
+
+    async def slow(args):
+        await asyncio.sleep(0.05)
+        return "搜索到的答案"
+
+    registry.register(
+        Tool(
+            name="slow",
+            description="慢工具",
+            parameters={"type": "object", "properties": {}},
+            func=slow,
+        )
+    )
+    runner = AsyncToolRunner()
+    ctx = {"conversation_id": "conv-a", "principal": "owner", "event_bus": bus}
+
+    async def scenario():
+        await runner.start(registry, "slow", {}, ctx)
+        await asyncio.sleep(0.15)
+
+    run(scenario())
+    history = store.history("conv-a")
+    assert any("搜索到的答案" in m["content"] for m in history)
+    assert delivered and delivered[0][0] == "conv-a" and "搜索到的答案" in delivered[0][1]
+    assert "搜索到的答案" in worker.last_result
+    # 归属不一致的事件被丢弃，不串话
+    bad = Trigger(
+        source="tool",
+        kind="tool_result",
+        text="别人的结果",
+        thread_id="conv-b",
+        meta={"task_id": "task-x", "conversation_id": "conv-a", "principal": "owner"},
+    )
+    run(bus.publish(bad))
+    assert store.history("conv-b") == []
+    assert all("别人的结果" not in m["content"] for m in store.history("conv-a"))
+
+
+def test_speculative_undelivered_draft_does_not_consume_energy(tmp_path):
+    llm = RecordingLLM(content="我不知道这个问题的答案，帮不上忙。")
+    client = make_client_with(tmp_path, llm)
+    client.put(
+        "/channels/qq/groups/g3/policy",
+        json={"mode": "proactive", "proactive_threshold": 0.5, "cooldown_seconds": 0},
+    )
+    r = client.post(
+        "/webhook/qq",
+        json={
+            "message": "这是什么情况？谁知道怎么办？",
+            "user_id": "u9",
+            "is_group": True,
+            "group_id": "g3",
+        },
+    )
+    assert r.status_code == 200
+    assert r.json()["skipped"] is True
+    assert r.json()["energy"] == 100

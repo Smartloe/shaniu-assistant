@@ -86,7 +86,12 @@ class Router:
     spills: SpillStore | None = None
     simple_max_chars: int = 40
     spill_budget_chars: int = 500
-    global_digest: list[str] = field(default_factory=list)
+    # read_spill 工具是否对模型可用：不可用（TOOLS_ENABLED=false 或无注册表）时
+    # 不做 Spill 替换，保留全文传递，避免模型只能按摘要前缀回答（Codex PR #3 P2）。
+    spill_reader_available: bool = True
+    # 全局摘要按归属主体分开记：(principal, line)，注入时只给同一主体，
+    # 保持与长期事实一致的 principal 隔离口径。
+    global_digest: list[tuple[str, str]] = field(default_factory=list)
     digest_limit: int = 50
     stats: dict = field(
         default_factory=lambda: {
@@ -98,16 +103,26 @@ class Router:
         }
     )
 
-    def _remember(self, line: str) -> None:
-        self.global_digest.append(line)
+    def _remember(self, line: str, principal: str = "owner") -> None:
+        self.global_digest.append((principal, line))
         if len(self.global_digest) > self.digest_limit:
             self.global_digest = self.global_digest[-self.digest_limit :]
 
-    def global_context(self) -> str:
-        """Router 全局上下文：只注入 ID + 摘要（Inline），长内容经 Spill 引用展开。"""
-        if not self.global_digest:
+    def global_context(self, principal: str = "owner", max_chars: int = 2000) -> str:
+        """Router 全局上下文：只注入 ID + 摘要（Inline），长内容经 Spill 引用展开。
+
+        按归属主体过滤：只返回同一 principal 的摘要行（与长期事实同一隔离口径），
+        避免把他人的会话摘要带进当前模型上下文。总长超上限时丢弃最旧的行。
+        """
+        lines = [line for owner, line in self.global_digest if owner == principal][-20:]
+        if not lines:
             return ""
-        return "【全局任务摘要】\n" + "\n".join(self.global_digest[-20:])
+        header = "【全局近况（Router 跨任务摘要）】"
+        while lines and len(header) + 1 + len("\n".join(lines)) > max_chars:
+            lines.pop(0)
+        if not lines:
+            return ""
+        return header + "\n" + "\n".join(lines)
 
     async def dispatch(
         self,
@@ -127,32 +142,41 @@ class Router:
 
         text = trigger.text
         if self.spills is not None and len(text) > self.spill_budget_chars:
-            inline, spill_id = self.spills.inline_or_spill(
-                text, self.spill_budget_chars, related_ids=[trigger.id]
-            )
-            trigger.meta["inline_text"] = inline
-            trigger.meta["spill_id"] = spill_id
-            # 超预算只把摘要 + spill 引用交给模型，原文经 read_spill 按需展开，
-            # 避免长消息吃满上下文（Codex PR #3 P2）。
-            text = inline
+            if self.spill_reader_available:
+                inline, spill_id = self.spills.inline_or_spill(
+                    text, self.spill_budget_chars, related_ids=[trigger.id]
+                )
+                trigger.meta["inline_text"] = inline
+                trigger.meta["spill_id"] = spill_id
+                # 超预算只把摘要 + spill 引用交给模型，原文经 read_spill 按需展开，
+                # 避免长消息吃满上下文（Codex PR #3 P2）。
+                text = inline
+            else:
+                # 模型没有 read_spill 可用（工具关闭/无注册表）时不截断：
+                # 保留全文传递，否则模型只能按摘要前缀回答（Codex PR #3 P2）。
+                trigger.meta["spill_skipped_no_reader"] = True
 
         worker = self.workers.worker_for_thread(trigger.thread_id) if trigger.thread_id else None
         if worker is not None:
             self.stats["thread_direct_pass"] += 1
             reply = await self.workers.run(worker, text, worker_fn)
-            self._remember(f"{trigger.inline()} -> worker {worker.id} :: {summarize(reply)}")
+            self._remember(
+                f"{trigger.inline()} -> worker {worker.id} :: {summarize(reply)}", principal
+            )
             return reply
 
         if not is_complex(text, self.simple_max_chars):
             self.stats["direct_replies"] += 1
             reply = await direct_fn(conversation_id, text)
-            self._remember(f"{trigger.inline()} -> direct :: {summarize(reply)}")
+            self._remember(f"{trigger.inline()} -> direct :: {summarize(reply)}", principal)
             return reply
 
         self.stats["worker_dispatches"] += 1
         worker = self.workers.create(trigger.thread_id, conversation_id, principal)
         reply = await self.workers.run(worker, text, worker_fn)
-        self._remember(f"{trigger.inline()} -> worker {worker.id} :: {summarize(reply)}")
+        self._remember(
+            f"{trigger.inline()} -> worker {worker.id} :: {summarize(reply)}", principal
+        )
         return reply
 
     def status(self) -> dict:
