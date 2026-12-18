@@ -370,6 +370,9 @@ def create_app(
     ) -> tuple[str, ChatResult | None]:
         # 回合闸门：本回合落库完成前，异步工具结果只排队不追加，
         # 保证历史顺序为 问题→回复→异步结果（Codex PR #3 P2）。
+        # 上一回合排空未完时先等排空，避免新回合 prompt 看不到
+        # 尚未送达的排队结果（Codex PR #3 P2）。
+        await turn_gate.wait_idle(conv_id)
         turn_gate.begin(conv_id)
         try:
             return await _run_chat_turn(conv_id, state, user_text, **kwargs)
@@ -845,7 +848,8 @@ def create_app(
         async def events() -> AsyncIterator[str]:
             # 回合闸门与 _run_chat 同口径：流式回合落库前异步结果只排队，
             # 避免 /chat/stream 带工具时结果抢在问题/回复之前进历史
-            # （Codex PR #3 P2）。
+            # （Codex PR #3 P2）；排空未完先等排空再开始本回合。
+            await turn_gate.wait_idle(conv_id)
             turn_gate.begin(conv_id)
             try:
                 def sse(payload: dict) -> str:

@@ -1141,3 +1141,78 @@ def test_stream_turn_gates_async_results(tmp_path):
     assert [m["role"] for m in history] == ["user", "assistant", "assistant"]
     assert history[0]["content"] == "帮我搜一下"
     assert "流式搜索结果" in history[-1]["content"]
+
+
+# ---------------------------------------------------------------- v3 收尾小修回归
+
+
+def test_watchdog_findings_bounded_and_deduped(tmp_path):
+    """持续问题不无限插入 finding：窗口内去重刷新，总量封顶修剪。"""
+    workers = WorkerManager(str(tmp_path / "w.db"))
+    w = workers.create("t1", "c1")
+    w.status = "running"
+    base = time.time()
+    w.last_progress_at = base - 3600
+    watchdog = Watchdog(
+        str(tmp_path / "w.db"),
+        workers,
+        stale_seconds=600,
+        max_findings=5,
+        dedupe_window_seconds=3600,
+    )
+    # 周期巡检同一持续卡死问题：每轮都报，但落库只保留一条并刷新
+    for i in range(10):
+        findings = watchdog.check_once(now=base + i * 60)
+        assert any(f.kind == "stale_worker" for f in findings)
+    rows = watchdog.store.recent(100)
+    assert len([r for r in rows if r["kind"] == "stale_worker"]) == 1
+    # 去重窗口外再次出现视为新事件
+    watchdog.check_once(now=base + 7200)
+    rows = watchdog.store.recent(100)
+    assert len([r for r in rows if r["kind"] == "stale_worker"]) == 2
+    # 不同目标持续产生新 finding 时总量封顶，只保留最近 max_findings 条
+    for n in range(10):
+        other = workers.create(f"t{n + 2}", f"c{n + 2}")
+        other.status = "running"
+        other.last_progress_at = base - 3600
+        watchdog.check_once(now=base + 7300 + n)
+    assert len(watchdog.store.recent(100)) <= 5
+
+
+def test_turn_gate_held_while_draining():
+    """排空期间闸门保持关闭：新结果继续排队，新回合等排空后才开始。"""
+    gate = TurnGate()
+    order: list[str] = []
+    release = asyncio.Event()
+
+    async def first() -> None:
+        await release.wait()  # 模拟渠道送达 await 网络 I/O
+        order.append("first")
+
+    async def second() -> None:
+        order.append("second")
+
+    async def third() -> None:
+        order.append("third")
+
+    async def scenario() -> None:
+        gate.begin("conv-drain")
+        assert gate.defer("conv-drain", first)
+        assert gate.defer("conv-drain", second)
+        drain = asyncio.create_task(gate.end("conv-drain"))
+        await asyncio.sleep(0.02)  # 排空已开始，卡在 first 的送达上
+        # 排空期间到达的结果不得插队立即执行，只能排队
+        assert gate.defer("conv-drain", third)
+        # 新回合须等排空完成
+        waiter = asyncio.create_task(gate.wait_idle("conv-drain"))
+        await asyncio.sleep(0.02)
+        assert not waiter.done()
+        assert order == []
+        release.set()
+        await drain
+        await waiter
+        # 全部按到达顺序送达后闸门才放行
+        assert order == ["first", "second", "third"]
+        assert not gate.defer("conv-drain", second)
+
+    run(scenario())

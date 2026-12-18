@@ -38,9 +38,25 @@ class Finding:
 
 
 class WatchdogStore:
-    def __init__(self, db_path: str) -> None:
+    """findings 落库：同类持续问题去重刷新，历史总量有界（Codex PR #3 P2）。
+
+    周期巡检对同一持续问题（如 Worker 长时间卡死）每轮都会产生 finding；
+    若每轮都插入新行，SQLite 会无界增长。故同一 (kind, target) 在去重
+    窗口内只刷新已有行的 detail/created_at，不新增行；窗口外再次出现
+    视为新事件插入。同时保留行数封顶，超限修剪最旧记录。
+    """
+
+    def __init__(
+        self,
+        db_path: str,
+        *,
+        max_findings: int = 500,
+        dedupe_window_seconds: float = 3600.0,
+    ) -> None:
         path = Path(db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_findings = max(1, max_findings)
+        self.dedupe_window_seconds = max(0.0, dedupe_window_seconds)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._lock = threading.Lock()
         with self._lock, self._conn:
@@ -56,13 +72,39 @@ class WatchdogStore:
                 """
             )
 
-    def add(self, finding: Finding) -> None:
+    def add(self, finding: Finding) -> bool:
+        """写入 finding；同 (kind, target) 在去重窗口内则刷新已有行。
+
+        返回 True 表示新增行，False 表示去重刷新（未新增）。
+        """
         with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT id, created_at FROM watchdog_findings"
+                " WHERE kind = ? AND target = ? ORDER BY id DESC LIMIT 1",
+                (finding.kind, finding.target),
+            ).fetchone()
+            if (
+                row is not None
+                and finding.created_at - row[1] <= self.dedupe_window_seconds
+            ):
+                self._conn.execute(
+                    "UPDATE watchdog_findings SET detail = ?, created_at = ?"
+                    " WHERE id = ?",
+                    (finding.detail, finding.created_at, row[0]),
+                )
+                return False
             self._conn.execute(
                 "INSERT INTO watchdog_findings (kind, target, detail, created_at)"
                 " VALUES (?, ?, ?, ?)",
                 (finding.kind, finding.target, finding.detail, finding.created_at),
             )
+            # 历史封顶：只保留最近 max_findings 条，修剪最旧记录
+            self._conn.execute(
+                "DELETE FROM watchdog_findings WHERE id NOT IN"
+                " (SELECT id FROM watchdog_findings ORDER BY id DESC LIMIT ?)",
+                (self.max_findings,),
+            )
+            return True
 
     def recent(self, limit: int = 20) -> list[dict]:
         with self._lock:
@@ -88,8 +130,14 @@ class Watchdog:
         max_failures: int = 3,
         interval_seconds: float = 60.0,
         infra_check: Callable[[], list[str]] | None = None,
+        max_findings: int = 500,
+        dedupe_window_seconds: float = 3600.0,
     ) -> None:
-        self.store = WatchdogStore(db_path)
+        self.store = WatchdogStore(
+            db_path,
+            max_findings=max_findings,
+            dedupe_window_seconds=dedupe_window_seconds,
+        )
         self.workers = workers
         self.stale_seconds = stale_seconds
         self.max_failures = max_failures
@@ -146,8 +194,11 @@ class Watchdog:
                     )
                 )
         for finding in findings:
-            self.store.add(finding)
-            logger.warning("Watchdog 发现 %s %s: %s", finding.kind, finding.target, finding.detail)
+            # 去重刷新（持续问题）不重复刷警告日志，只报新事件
+            if self.store.add(finding):
+                logger.warning(
+                    "Watchdog 发现 %s %s: %s", finding.kind, finding.target, finding.detail
+                )
         return findings
 
     async def _loop(self) -> None:
