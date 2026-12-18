@@ -6,7 +6,7 @@ import base64
 import hmac
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -40,15 +40,25 @@ from app.channels.qq import OneBotClient, QQBotClient
 from app.channels.wechat import WeChatClient
 from app.channels.wechat_ilink import CredentialStore, ILinkClient, ILinkService
 from app.channels.wecom import WeComClient
+from app.events import EventBus, FastPathRules, SpillStore, Trigger
 from app.llm import ChatResult, LLMClient, LLMError
 from app.longterm import OWNER_PRINCIPAL, FactStore, make_longterm_tools
 from app.memory import ConversationStore
 from app.persona import Persona, SessionState
+from app.router import Router, format_reply, speculative_worth_delivering
 from app.scheduler import JobStore, Scheduler, compute_next_run, make_scheduler_tools
 from app.settings import Settings, load_settings
 from app.skills import load_skills
-from app.tools import ToolRegistry, default_registry
+from app.tools import (
+    ToolRegistry,
+    TurnGate,
+    default_registry,
+    make_read_spill_tool,
+    make_tool_result_handler,
+)
 from app.voice import AUDIO_CONTENT_TYPES, VoiceClient, VoiceError
+from app.watchdog import Watchdog
+from app.worker import WorkerManager
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -140,10 +150,58 @@ def create_app(
     persona = persona or Persona(settings.boot_password)
     facts = facts or FactStore(settings.db_path)
 
+    # Super-agent v3：事件总线 + Spill 存储 + Worker 管理 + Router + Watchdog
+    spill_store = SpillStore(settings.db_path)
+    # 回合落库串行化：异步结果等发起回合落库后再追加，保历史顺序
+    turn_gate = TurnGate()
+    event_bus = EventBus(rules=FastPathRules(accept_sources={"web", "scheduler"}))
+    worker_manager = WorkerManager(settings.db_path)
+    router = Router(
+        bus=event_bus,
+        workers=worker_manager,
+        spills=spill_store,
+        simple_max_chars=settings.router_simple_max_chars,
+        spill_budget_chars=settings.spill_inline_budget_chars,
+    )
+
+    def _infra_problems() -> list[str]:
+        problems: list[str] = []
+        for provider in llm.provider_status():
+            if not provider.get("available", True):
+                problems.append(f"模型服务商 {provider.get('name')} 当前不可用")
+        try:
+            facts.all()
+        except Exception as exc:
+            problems.append(f"数据库不可达：{exc}")
+        return problems
+
+    watchdog = Watchdog(
+        settings.db_path,
+        worker_manager,
+        stale_seconds=settings.watchdog_stale_seconds,
+        max_failures=settings.watchdog_max_failures,
+        interval_seconds=settings.watchdog_interval_seconds,
+        infra_check=_infra_problems,
+    )
+
     def _on_reminder_fire(job: dict) -> None:
         conv_id = job["conversation_id"] or "default"
         store.ensure_conversation(conv_id)
         store.append(conv_id, "assistant", f"⏰ 提醒：{job['text']}")
+        # 提醒到期也是环境事件：转成 Trigger 入总线供 Router/Watchdog 观测
+        trigger = Trigger(
+            source="scheduler",
+            kind="reminder",
+            text=str(job["text"]),
+            thread_id=conv_id,
+            meta={"explicit_request": True},
+        )
+        try:
+            import asyncio
+
+            asyncio.get_running_loop().create_task(event_bus.publish(trigger))
+        except RuntimeError:
+            pass
 
     if scheduler is None:
         scheduler = Scheduler(
@@ -162,7 +220,13 @@ def create_app(
             tools.register(tool)
         for tool in make_scheduler_tools(scheduler):
             tools.register(tool)
+        tools.register(make_read_spill_tool(spill_store))
         skill_result = load_skills(skills_dir or settings.skills_dir, tools)
+    # Spill 替换的前提是模型真能调用 read_spill：工具关闭或注册表缺失时
+    # Router 保留全文传递，避免长消息被截成无法展开的摘要（Codex PR #3 P2）。
+    router.spill_reader_available = bool(
+        settings.tools_enabled and tools is not None and "read_spill" in tools.tools
+    )
 
     if voice is None:
         voice = VoiceClient(
@@ -214,10 +278,25 @@ def create_app(
         if settings.service_api_key and x_api_key != settings.service_api_key:
             raise HTTPException(status_code=401, detail="无效的访问密钥")
 
+    def _status_sensitive_allowed(x_api_key: str | None) -> bool:
+        """状态接口敏感明细的放行条件：配置了 SERVICE_API_KEY 且请求带对了。
+
+        配置了 key 时带错/不带直接 401（与其它管理端点一致）；未配置 key 时
+        只返回计数摘要，不返回 Worker 记录/Trigger 文本/findings 明细，避免
+        未认证调用方读走他人私密任务输出（Codex PR #3 P2）。
+        """
+        if settings.service_api_key:
+            if x_api_key != settings.service_api_key:
+                raise HTTPException(status_code=401, detail="无效的访问密钥")
+            return True
+        return False
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         logger.info("傻妞服务启动 v%s，服务商: %s", __version__, [p.name for p in llm.providers])
         scheduler.start()
+        if settings.superagent_enabled:
+            watchdog.start()
         ilink_service = ilink_holder.get("service")
         if ilink_service is not None and ilink_service.logged_in:
             await ilink_service.client.notify(start=True)
@@ -225,6 +304,7 @@ def create_app(
         yield
         if ilink_service is not None:
             await ilink_service.stop_monitor()
+        await watchdog.stop()
         await scheduler.stop()
         await llm.aclose()
         store.close()
@@ -251,7 +331,11 @@ def create_app(
         was_awaiting_password = state.awaiting_password
         canned = persona.handle_command(state, req.message)
         # 开机密码尝试不落库原文，避免密码随会话历史发给模型服务商
-        stored_text = "（开机密码已隐藏）" if was_awaiting_password else req.message
+        stored_text = (
+            "（开机密码已隐藏）"
+            if was_awaiting_password or persona.is_boot_password(req.message)
+            else req.message
+        )
         return conv_id, state, canned, stored_text
 
     def _build_messages(
@@ -260,10 +344,15 @@ def create_app(
         user_text: str,
         principal: str = OWNER_PRINCIPAL,
         inject_facts: bool = True,
+        global_context: str = "",
     ) -> list[dict]:
         # 长期事实只注入归属主体自己的；群聊不注入（回复对全群可见，防隐私外泄）
         fact_block = facts.prompt_block(principal) if inject_facts else ""
         system = persona.system_prompt(state) + fact_block
+        if global_context:
+            # Router 跨任务摘要（已按 principal 过滤并限长）注入系统提示，
+            # 让后续会话与 Worker 能看到全局近况（Codex PR #3 P2）。
+            system += "\n\n" + global_context
         messages = [{"role": "system", "content": system}]
         for item in store.history(conv_id, settings.max_history_chars):
             # 历史里若有旧版存下的开机密码原文，发送前打码（防旧库泄露）
@@ -277,6 +366,20 @@ def create_app(
         conv_id: str,
         state: SessionState,
         user_text: str,
+        **kwargs,
+    ) -> tuple[str, ChatResult | None]:
+        # 回合闸门：本回合落库完成前，异步工具结果只排队不追加，
+        # 保证历史顺序为 问题→回复→异步结果（Codex PR #3 P2）。
+        turn_gate.begin(conv_id)
+        try:
+            return await _run_chat_turn(conv_id, state, user_text, **kwargs)
+        finally:
+            await turn_gate.end(conv_id)
+
+    async def _run_chat_turn(
+        conv_id: str,
+        state: SessionState,
+        user_text: str,
         *,
         model: str | None = None,
         temperature: float | None = None,
@@ -284,21 +387,31 @@ def create_app(
         principal: str = OWNER_PRINCIPAL,
         inject_facts: bool = True,
         facts_recall_allowed: bool = True,
+        global_context: str = "",
+        is_group: bool = False,
+        reply_transform: Callable[[str], str] | None = None,
     ) -> tuple[str, ChatResult | None]:
         """共用聊天管线：说明书指令拦截 → 大模型（可带工具）→ 能量结算 → 落库。
 
         返回 (回复文本, 模型结果)；说明书固定回复时模型结果为 None。
+        reply_transform 在落库前对回复做信道规范化（如 IM 群聊截断），
+        保证历史里存的与实际发出的一致（Codex PR #3 P2）。
         """
         was_awaiting_password = state.awaiting_password
         canned = persona.handle_command(state, user_text)
         if canned is not None:
             # 开机密码尝试不落库原文，避免密码随会话历史发给模型服务商
             stored_text = "（开机密码已隐藏）" if was_awaiting_password else user_text
+            reply = reply_transform(canned) if reply_transform else canned
             store.append(conv_id, "user", stored_text)
-            store.append(conv_id, "assistant", canned)
-            return canned, None
+            store.append(conv_id, "assistant", reply)
+            return reply, None
+        # 非等待认证时误发开机密码原文：同样打码后再进模型与历史
+        model_text = "（开机密码已隐藏）" if persona.is_boot_password(user_text) else user_text
         result = await llm.chat(
-            _build_messages(conv_id, state, user_text, principal, inject_facts),
+            _build_messages(
+                conv_id, state, model_text, principal, inject_facts, global_context
+            ),
             temperature=temperature if temperature is not None else settings.temperature,
             max_tokens=settings.max_tokens,
             model=model,
@@ -309,11 +422,16 @@ def create_app(
                 "facts": facts,
                 "principal": principal,
                 "facts_recall_allowed": facts_recall_allowed,
+                "event_bus": event_bus,
+                # 异步任务来源标记：群聊结果只落库不主动推送（Codex PR #3 P2）
+                "is_group": is_group,
             },
         )
         alert = persona.consume_energy(state)
         reply = result.content + (f"\n\n{alert}" if alert else "")
-        store.append(conv_id, "user", user_text)
+        if reply_transform:
+            reply = reply_transform(reply)
+        store.append(conv_id, "user", model_text)
         store.append(conv_id, "assistant", reply)
         return reply, result
 
@@ -323,6 +441,10 @@ def create_app(
         principal: str = OWNER_PRINCIPAL,
         inject_facts: bool = True,
         facts_recall_allowed: bool = True,
+        result_sink: dict | None = None,
+        global_context: str = "",
+        is_group: bool = False,
+        reply_transform: Callable[[str], str] | None = None,
     ) -> str:
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
@@ -334,9 +456,16 @@ def create_app(
                 principal=principal,
                 inject_facts=inject_facts,
                 facts_recall_allowed=facts_recall_allowed,
+                global_context=global_context,
+                is_group=is_group,
+                reply_transform=reply_transform,
             )
+            if result_sink is not None:
+                result_sink["result"] = _result
             return reply
         except LLMError as exc:
+            if result_sink is not None:
+                result_sink["error"] = exc
             logger.error("渠道会话 %s 模型调用失败: %s", conv_id, exc)
             return "傻妞暂时联系不上主机，请稍后再试。"
 
@@ -348,10 +477,115 @@ def create_app(
             return OWNER_PRINCIPAL
         return f"{channel}:{sender_id}"
 
+    async def _routed_chat(
+        conv_id: str,
+        text: str,
+        *,
+        source: str,
+        principal: str = OWNER_PRINCIPAL,
+        inject_facts: bool = True,
+        facts_recall_allowed: bool = True,
+        result_sink: dict | None = None,
+        is_group: bool = False,
+        reply_transform: Callable[[str], str] | None = None,
+    ) -> str:
+        """Super-agent 入站：事件入总线 → Router 分派（直回/Worker/Thread 直通）。
+
+        上层（渠道策略/私聊）已决定要回应，故 Trigger 标记 explicit_request，
+        Fast Path 直接准入；分派失败时回退到原聊天管线，保证行为兼容。
+        """
+        if not settings.superagent_enabled:
+            return await _chat_on_conv(
+                conv_id,
+                text,
+                principal=principal,
+                inject_facts=inject_facts,
+                facts_recall_allowed=facts_recall_allowed,
+                result_sink=result_sink,
+                is_group=is_group,
+                reply_transform=reply_transform,
+            )
+        # 开机密码尝试不进入 Trigger 摘要/全局 digest，避免密码随摘要扩散；
+        # 等待认证期间的任何输入（包括输错的尝试）都按敏感内容打码，
+        # 否则错输内容会经 digest 注入后续模型请求（Codex PR #3 P2）。
+        # 认证校验必须拿到原文，故经 dispatch_text 单独传给回调处理，
+        # Trigger 本身只承载打码文本。
+        sensitive_input = session_of(conv_id).awaiting_password or persona.is_boot_password(text)
+        trigger_text = "（开机密码已隐藏）" if sensitive_input else text
+        trigger = Trigger(
+            source=source,
+            kind="message",
+            text=trigger_text,
+            thread_id=conv_id,
+            meta={"explicit_request": True},
+        )
+        # 全局近况只注入非群聊上下文（群回复对全群可见，与长期事实同一口径：
+        # 群聊不注入跨会话摘要，防私聊内容外泄）；digest 本身已按 principal 过滤。
+        gctx = router.global_context(principal) if inject_facts else ""
+
+        async def _direct(cid: str, t: str) -> str:
+            return await _chat_on_conv(
+                cid,
+                t,
+                principal=principal,
+                inject_facts=inject_facts,
+                facts_recall_allowed=facts_recall_allowed,
+                result_sink=result_sink,
+                global_context=gctx,
+                is_group=is_group,
+                reply_transform=reply_transform,
+            )
+
+        async def _worker(_worker_session, t: str) -> str:
+            return await _chat_on_conv(
+                _worker_session.conversation_id,
+                t,
+                principal=principal,
+                inject_facts=inject_facts,
+                facts_recall_allowed=facts_recall_allowed,
+                result_sink=result_sink,
+                global_context=gctx,
+                is_group=is_group,
+                reply_transform=reply_transform,
+            )
+
+        try:
+            reply = await router.dispatch(
+                trigger,
+                conversation_id=conv_id,
+                principal=principal,
+                direct_fn=_direct,
+                worker_fn=_worker,
+                dispatch_text=text if sensitive_input else None,
+            )
+        except Exception as exc:
+            logger.warning("Router 分派失败，回退直连管线: %s", exc)
+            reply = None
+        if reply is None:
+            return await _direct(conv_id, text)
+        return reply
+
+    async def _draft_reply(conv_id: str, text: str, principal: str) -> str:
+        """投机执行草稿：只生成不落库，达价值门槛才由调用方交付。"""
+        state = session_of(conv_id)
+        try:
+            result = await llm.chat(
+                _build_messages(conv_id, state, text, principal, inject_facts=False),
+                temperature=settings.temperature,
+                max_tokens=settings.max_tokens,
+            )
+            return result.content
+        except LLMError as exc:
+            logger.warning("投机草稿生成失败: %s", exc)
+            return ""
+
     async def _channel_chat(channel: str, user_id: str, text: str) -> str:
-        """渠道私聊入口：会话 ID 为 f"{channel}:{user_id}"。"""
-        return await _chat_on_conv(
-            f"{channel}:{user_id}", text, principal=_principal_for(channel, user_id)
+        """渠道私聊入口：会话 ID 为 f"{channel}:{user_id}"，经 Router 分派。"""
+        return await _routed_chat(
+            f"{channel}:{user_id}",
+            text,
+            source=channel,
+            principal=_principal_for(channel, user_id),
         )
 
     # 群聊策略引擎（五种触发模式 + 频率控制 + 主人指令）
@@ -415,13 +649,80 @@ def create_app(
             store.append(conv_id, "user", f"[{sender_label}] {inbound.text}")
             logger.debug("群聊不回应 %s: %s", conv_id, reason)
             return None
+        principal = _principal_for(inbound.channel, inbound.sender_id or inbound.user_id)
+        # 投机执行（v3）：主动插话先后台生成草稿，达价值门槛才交付，否则静默丢弃
+        if settings.speculative_enabled and reason.startswith("proactive_score"):
+            try:
+                score = float(reason.split("=", 1)[1])
+            except (IndexError, ValueError):
+                score = 0.0
+            draft = await _draft_reply(conv_id, inbound.text, principal)
+            if not speculative_worth_delivering(
+                draft, score=score, min_score=settings.speculative_min_score
+            ):
+                store.append(conv_id, "user", f"[{sender_label}] {inbound.text}")
+                logger.debug("投机草稿未达门槛，静默丢弃 %s score=%.2f", conv_id, score)
+                return None
+            # 草稿被接受交付后与普通群回复同口径扣能量（含低能量警报）；
+            # 未交付的草稿在上面已静默丢弃，不扣（Codex PR #3 P2）。
+            alert = persona.consume_energy(session_of(conv_id))
+            # 警报计入群聊字数上限：先给警报留预算再截断草稿，最终发出
+            # 文本不超 IM_GROUP_REPLY_MAX_CHARS 且警报完整保留
+            # （Codex PR #3 P2）。
+            cap = settings.im_group_reply_max_chars
+            if alert and cap > 0:
+                budget = cap - len(alert) - 2
+                if budget > 0:
+                    reply = (
+                        format_reply(
+                            draft,
+                            channel=inbound.channel,
+                            is_group=True,
+                            im_group_max_chars=budget,
+                        )[:budget]
+                        + f"\n\n{alert}"
+                    )
+                else:
+                    reply = format_reply(
+                        alert,
+                        channel=inbound.channel,
+                        is_group=True,
+                        im_group_max_chars=cap,
+                    )[:cap]
+            else:
+                reply = format_reply(
+                    draft + (f"\n\n{alert}" if alert else ""),
+                    channel=inbound.channel,
+                    is_group=True,
+                    im_group_max_chars=cap,
+                )
+            store.append(conv_id, "user", inbound.text)
+            store.append(conv_id, "assistant", reply)
+            if not defer_reply_record:
+                policy_engine.mark_replied(event)
+            return reply
         # 群聊：事实按发言者隔离存取，但不注入、不查询（回复对全群可见，防私聊事实外泄）
-        reply = await _chat_on_conv(
+        # 截断在落库前完成，历史与群里实际看到的一致（Codex PR #3 P2）
+        reply = await _routed_chat(
             conv_id,
             inbound.text,
-            principal=_principal_for(inbound.channel, inbound.sender_id or inbound.user_id),
+            source=inbound.channel,
+            principal=principal,
             inject_facts=False,
             facts_recall_allowed=False,
+            is_group=True,
+            reply_transform=lambda r: format_reply(
+                r,
+                channel=inbound.channel,
+                is_group=True,
+                im_group_max_chars=settings.im_group_reply_max_chars,
+            ),
+        )
+        reply = format_reply(
+            reply,
+            channel=inbound.channel,
+            is_group=True,
+            im_group_max_chars=settings.im_group_reply_max_chars,
         )
         if not defer_reply_record:
             policy_engine.mark_replied(event)
@@ -434,6 +735,7 @@ def create_app(
         channel_version=settings.wechat_ilink_channel_version,
         transport=channel_transport,
     )
+
     async def _ilink_chat(inbound):
         return await _channel_message(inbound, defer_reply_record=True)
 
@@ -441,6 +743,24 @@ def create_app(
         ilink_client, chat_fn=_ilink_chat, on_reply_delivered=_record_group_reply
     )
     ilink_holder["service"] = ilink_service
+
+    async def _deliver_async_result(conv_id: str, text: str) -> None:
+        """异步结果主动送达：仅私聊会话尝试经原渠道发送，群聊只落库防刷屏。"""
+        channel, _, user_id = conv_id.partition(":")
+        if not user_id or user_id.startswith("group:"):
+            return
+        if channel == "feishu" and feishu_client.configured:
+            await feishu_client.send_text(user_id, text, receive_id_type="open_id")
+        elif channel == "qq" and onebot_client.configured and user_id.isdigit():
+            await onebot_client.send_reply({"kind": "onebot_private", "id": user_id}, text)
+
+    # 异步工具结果路由：tool_result 事件 → 落库请求会话 + 通知 Worker + 渠道送达，
+    # 不再只是事件总线上的遥测（Codex PR #3 P2）。
+    event_bus.subscribe(
+        make_tool_result_handler(
+            store, workers=worker_manager, deliver=_deliver_async_result, gate=turn_gate
+        )
+    )
 
     @app.get("/health")
     async def health() -> dict:
@@ -464,6 +784,12 @@ def create_app(
             "memory_facts": len(facts.all()),
             "active_reminders": len(scheduler.store.list()),
             "voice": {"asr_model": settings.asr_model, "tts_model": settings.tts_model},
+            "superagent": {
+                "enabled": settings.superagent_enabled,
+                "router_stats": dict(router.stats),
+                "watchdog_last_check": watchdog.last_check_at,
+                "watchdog_findings": len(watchdog.store.recent(5)),
+            },
             "conversations": len(store.list_conversations()),
             "timestamp": datetime.now().isoformat(),
         }
@@ -473,6 +799,21 @@ def create_app(
         conv_id = req.conversation_id or store.create_conversation(title=req.message[:30])
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
+        # Web 入站同样入事件总线（观测/全局摘要），执行仍走原管线以保留模型元数据
+        await event_bus.publish(
+            Trigger(
+                source="web",
+                kind="message",
+                # 等待认证期间的任何输入（含输错尝试）都不进事件总线原文
+                text=(
+                    "（开机密码已隐藏）"
+                    if state.awaiting_password or persona.is_boot_password(req.message)
+                    else req.message
+                ),
+                thread_id=conv_id,
+                meta={"explicit_request": True},
+            )
+        )
         try:
             reply, result = await _run_chat(
                 conv_id,
@@ -502,76 +843,84 @@ def create_app(
         conv_id, state, canned, stored_text = _prepare(req)
 
         async def events() -> AsyncIterator[str]:
-            def sse(payload: dict) -> str:
-                return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            # 回合闸门与 _run_chat 同口径：流式回合落库前异步结果只排队，
+            # 避免 /chat/stream 带工具时结果抢在问题/回复之前进历史
+            # （Codex PR #3 P2）。
+            turn_gate.begin(conv_id)
+            try:
+                def sse(payload: dict) -> str:
+                    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
-            yield sse({"type": "meta", "conversation_id": conv_id})
-            if canned is not None:
-                store.append(conv_id, "user", stored_text)
-                store.append(conv_id, "assistant", canned)
-                yield sse({"type": "delta", "content": canned})
-                yield sse({"type": "done", "energy": state.energy, "mode": state.mode})
-                return
-            tools_used: list[str] = []
-            if req.use_tools and settings.tools_enabled and tools is not None:
-                # 带工具的请求走工具循环（与 /chat 一致），拿到完整回复后
-                # 再分片以 SSE delta 发出，避免流式路径绕过工具执行。
-                try:
-                    result = await llm.chat(
-                        _build_messages(conv_id, state, req.message),
-                        temperature=req.temperature
-                        if req.temperature is not None
-                        else settings.temperature,
-                        max_tokens=settings.max_tokens,
-                        model=req.model,
-                        tools=tools,
-                        tool_context={
-                            "conversation_id": conv_id,
-                            "scheduler": scheduler,
-                            "facts": facts,
-                            "principal": OWNER_PRINCIPAL,
-                        },
-                    )
-                except LLMError as exc:
-                    logger.error("流式模型调用失败: %s", exc)
-                    yield sse({"type": "error", "detail": "模型服务暂时不可用，请稍后重试"})
+                yield sse({"type": "meta", "conversation_id": conv_id})
+                if canned is not None:
+                    store.append(conv_id, "user", stored_text)
+                    store.append(conv_id, "assistant", canned)
+                    yield sse({"type": "delta", "content": canned})
+                    yield sse({"type": "done", "energy": state.energy, "mode": state.mode})
                     return
-                reply = result.content
-                tools_used = result.tools_used
-                for start in range(0, len(reply), 24):
-                    yield sse({"type": "delta", "content": reply[start : start + 24]})
-            else:
-                collected: list[str] = []
-                try:
-                    async for delta in llm.stream_chat(
-                        _build_messages(conv_id, state, req.message),
-                        temperature=req.temperature
-                        if req.temperature is not None
-                        else settings.temperature,
-                        max_tokens=settings.max_tokens,
-                        model=req.model,
-                    ):
-                        collected.append(delta)
-                        yield sse({"type": "delta", "content": delta})
-                except LLMError as exc:
-                    logger.error("流式模型调用失败: %s", exc)
-                    yield sse({"type": "error", "detail": "模型服务暂时不可用，请稍后重试"})
-                    return
-                reply = "".join(collected)
-            alert = persona.consume_energy(state)
-            if alert:
-                reply += f"\n\n{alert}"
-                yield sse({"type": "delta", "content": f"\n\n{alert}"})
-            store.append(conv_id, "user", req.message)
-            store.append(conv_id, "assistant", reply)
-            yield sse(
-                {
-                    "type": "done",
-                    "energy": state.energy,
-                    "mode": state.mode,
-                    "tools_used": tools_used,
-                }
-            )
+                tools_used: list[str] = []
+                if req.use_tools and settings.tools_enabled and tools is not None:
+                    # 带工具的请求走工具循环（与 /chat 一致），拿到完整回复后
+                    # 再分片以 SSE delta 发出，避免流式路径绕过工具执行。
+                    try:
+                        result = await llm.chat(
+                            _build_messages(conv_id, state, req.message),
+                            temperature=req.temperature
+                            if req.temperature is not None
+                            else settings.temperature,
+                            max_tokens=settings.max_tokens,
+                            model=req.model,
+                            tools=tools,
+                            tool_context={
+                                "conversation_id": conv_id,
+                                "scheduler": scheduler,
+                                "facts": facts,
+                                "principal": OWNER_PRINCIPAL,
+                                "event_bus": event_bus,
+                            },
+                        )
+                    except LLMError as exc:
+                        logger.error("流式模型调用失败: %s", exc)
+                        yield sse({"type": "error", "detail": "模型服务暂时不可用，请稍后重试"})
+                        return
+                    reply = result.content
+                    tools_used = result.tools_used
+                    for start in range(0, len(reply), 24):
+                        yield sse({"type": "delta", "content": reply[start : start + 24]})
+                else:
+                    collected: list[str] = []
+                    try:
+                        async for delta in llm.stream_chat(
+                            _build_messages(conv_id, state, req.message),
+                            temperature=req.temperature
+                            if req.temperature is not None
+                            else settings.temperature,
+                            max_tokens=settings.max_tokens,
+                            model=req.model,
+                        ):
+                            collected.append(delta)
+                            yield sse({"type": "delta", "content": delta})
+                    except LLMError as exc:
+                        logger.error("流式模型调用失败: %s", exc)
+                        yield sse({"type": "error", "detail": "模型服务暂时不可用，请稍后重试"})
+                        return
+                    reply = "".join(collected)
+                alert = persona.consume_energy(state)
+                if alert:
+                    reply += f"\n\n{alert}"
+                    yield sse({"type": "delta", "content": f"\n\n{alert}"})
+                store.append(conv_id, "user", req.message)
+                store.append(conv_id, "assistant", reply)
+                yield sse(
+                    {
+                        "type": "done",
+                        "energy": state.energy,
+                        "mode": state.mode,
+                        "tools_used": tools_used,
+                    }
+                )
+            finally:
+                await turn_gate.end(conv_id)
 
         return StreamingResponse(events(), media_type="text/event-stream")
 
@@ -670,6 +1019,10 @@ def create_app(
     async def delete_conversation(conversation_id: str) -> dict:
         sessions.pop(conversation_id, None)
         if store.delete_conversation(conversation_id):
+            # 同步清理该会话的 Spill 存档与 Router 全局摘要条目，避免已删
+            # 会话的长消息全文/摘要残留并继续注入后续上下文（Codex PR #3 P2）
+            spill_store.delete_for_conversation(conversation_id)
+            router.forget_conversation(conversation_id)
             return {"message": f"对话 {conversation_id} 已删除"}
         raise HTTPException(status_code=404, detail="对话不存在")
 
@@ -743,9 +1096,7 @@ def create_app(
                 is_reply_to_bot=req.is_reply_to_bot,
                 sender_id=req.user_id or "",
             )
-            reply = await _channel_message(
-                inbound, defer_reply_record=req.defer_reply_record
-            )
+            reply = await _channel_message(inbound, defer_reply_record=req.defer_reply_record)
             state = session_of(inbound.conversation_id)
             return {
                 "channel": channel,
@@ -761,18 +1112,40 @@ def create_app(
         conv_id = req.conversation_id or f"{channel}:{req.user_id or 'anonymous'}"
         store.ensure_conversation(conv_id)
         state = session_of(conv_id)
-        try:
-            reply, result = await _run_chat(
+        principal = _principal_for(channel, req.user_id or "anonymous")
+        if settings.superagent_enabled:
+            # 私聊（含 Telegram）统一经 Router 分派（Codex PR #3 P2）；
+            # result_sink 带回模型结果以保留 tools_used / 502 语义。
+            sink: dict = {}
+            reply = await _routed_chat(
                 conv_id,
-                state,
                 text,
-                principal=_principal_for(channel, req.user_id or "anonymous"),
-                inject_facts=not req.is_group,
-                facts_recall_allowed=not req.is_group,
+                source=channel,
+                principal=principal,
+                inject_facts=True,
+                facts_recall_allowed=True,
+                result_sink=sink,
             )
-        except LLMError as exc:
-            logger.error("模型调用失败: %s", exc)
-            raise HTTPException(status_code=502, detail="模型服务暂时不可用，请稍后重试") from exc
+            if "error" in sink:
+                raise HTTPException(
+                    status_code=502, detail="模型服务暂时不可用，请稍后重试"
+                ) from sink["error"]
+            result = sink.get("result")
+        else:
+            try:
+                reply, result = await _run_chat(
+                    conv_id,
+                    state,
+                    text,
+                    principal=principal,
+                    inject_facts=True,
+                    facts_recall_allowed=True,
+                )
+            except LLMError as exc:
+                logger.error("模型调用失败: %s", exc)
+                raise HTTPException(
+                    status_code=502, detail="模型服务暂时不可用，请稍后重试"
+                ) from exc
         return {
             "channel": channel,
             "conversation_id": conv_id,
@@ -786,9 +1159,7 @@ def create_app(
     @app.post("/webhook/{channel}/delivered", dependencies=[Depends(require_api_key)])
     async def webhook_delivered(channel: str, req: DeliveredRequest) -> dict:
         """通用 Webhook 群回复送达回执：发送成功后才计入冷却/每小时上限。"""
-        inbound = InboundMessage(
-            channel=channel, user_id="", text="", group_id=req.group_id
-        )
+        inbound = InboundMessage(channel=channel, user_id="", text="", group_id=req.group_id)
         _record_group_reply(inbound)
         return {"channel": channel, "group_id": req.group_id, "recorded": True}
 
@@ -871,9 +1242,7 @@ def create_app(
         # 入站鉴权：配置了 OneBot token 或服务密钥时，事件必须携带匹配凭据
         # （Authorization: Bearer <token> / X-API-Key / ?access_token=），
         # 防止伪造消息与发送者 ID 触发回复或冒充主人改群策略。
-        expected_tokens = [
-            t for t in (onebot_client.access_token, settings.service_api_key) if t
-        ]
+        expected_tokens = [t for t in (onebot_client.access_token, settings.service_api_key) if t]
         if expected_tokens:
             provided = ""
             auth = request.headers.get("authorization", "")
@@ -1109,6 +1478,28 @@ def create_app(
             return {"message": "已恢复默认策略", "default_mode": policy_engine.default_mode}
         raise HTTPException(status_code=404, detail="该群未配置自定义策略")
 
+    # ---------------------------------------------------------------- Super-agent v3 状态
+
+    @app.get("/superagent/status")
+    async def superagent_status(x_api_key: str | None = Header(None)) -> dict:
+        sensitive = _status_sensitive_allowed(x_api_key)
+        return {
+            "enabled": settings.superagent_enabled,
+            **router.status(include_sensitive=sensitive),
+        }
+
+    @app.get("/watchdog/status")
+    async def watchdog_status(x_api_key: str | None = Header(None)) -> dict:
+        return watchdog.status(include_sensitive=_status_sensitive_allowed(x_api_key))
+
+    @app.post("/watchdog/check")
+    async def watchdog_check(x_api_key: str | None = Header(None)) -> dict:
+        sensitive = _status_sensitive_allowed(x_api_key)
+        findings = watchdog.check_once()
+        if not sensitive:
+            return {"findings": [], "total": len(findings)}
+        return {"findings": [f.to_dict() for f in findings], "total": len(findings)}
+
     @app.get("/", include_in_schema=False)
     async def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
@@ -1130,6 +1521,11 @@ def create_app(
     }
     app.state.ilink = ilink_service
     app.state.policy_engine = policy_engine
+    app.state.router = router
+    app.state.event_bus = event_bus
+    app.state.worker_manager = worker_manager
+    app.state.watchdog = watchdog
+    app.state.spill_store = spill_store
 
     @app.exception_handler(Exception)
     async def unhandled(_request: Request, exc: Exception) -> StreamingResponse:

@@ -52,6 +52,38 @@ flowchart TB
     POLICY --> GP
 ```
 
+## Super-agent 架构（v3）
+
+v3 按 DeepSeek《Super-agent 设计探索》的思路把单会话管线升级为双层架构，
+目标是让傻妞从「一个聊天窗口」变成「持续在线、能并行推进多件事的协作者」：
+
+- **双层 Router/Worker**（`app/router.py`、`app/worker.py`）：Router 常驻承接所有
+  入站事件，维护跨任务的全局记忆摘要，只做交互与分派、不直接执行工具；简单闲聊
+  直接回复，复杂任务派给上下文隔离的 Worker 执行，Worker 只向 Router 汇报结论。
+- **事件驱动 Trigger**（`app/events.py`）：渠道消息、提醒到期、外部 webhook 统一成
+  Trigger 入事件总线；两级过滤——Fast Path 用确定性规则（来源/白名单/明确请求）
+  快速准入，Slow Path 用 LLM 语义判断候选事件是否值得行动。
+- **Thread 订阅直通**：同一会话建 Thread，Worker 订阅后后续事件程序直通 Worker、
+  不经 Router 决策（省 token 与延迟）；订阅多对多、持久化到 SQLite，Worker 可退订交回。
+- **上下文 Inline & Spill**：Trigger/Thread/Worker 都有唯一 ID；Router 上下文只注入
+  ID + 摘要，长内容 Spill 到 SQLite，模型可用 `read_spill` 工具按引用逐跳展开（链式召回）。
+- **异步全双工工具**：耗时工具支持 start/stop 异步模式（`web_search_start` 立即返回
+  Started，完成后结果以事件回投，`web_search_stop` 可中途停止，`web_search_result` 取结果），
+  同步版 `web_search` 保留兼容。
+- **投机执行**：群聊主动模式命中候选事件时先后台生成回复草稿，达到价值门槛
+  （触发分数 + 草稿实质内容）才交付，否则静默丢弃，避免打扰。
+- **多信道输出规范**：IM 群聊回复截断到上限（默认 300 字，约 100 词），
+  私聊与 Web/API 保持完整结构化回复。
+- **Watchdog**（`app/watchdog.py`）：与调度器解耦的独立巡检，监控 Worker 是否长时间
+  无进展、是否重复失败，以及模型服务商/数据库健康；发现写入 SQLite，
+  可经 `GET /watchdog/status`、`POST /watchdog/check` 查询，`/superagent/status`
+  查看 Router/Worker/事件总线全貌。
+
+相关配置（环境变量，见 `.env.example`）：`SUPERAGENT_ENABLED`、
+`ROUTER_SIMPLE_MAX_CHARS`、`SPILL_INLINE_BUDGET_CHARS`、`IM_GROUP_REPLY_MAX_CHARS`、
+`SPECULATIVE_ENABLED`、`SPECULATIVE_MIN_SCORE`、`WATCHDOG_INTERVAL_SECONDS`、
+`WATCHDOG_STALE_SECONDS`、`WATCHDOG_MAX_FAILURES`。
+
 ## 快速开始
 
 ### 本地运行

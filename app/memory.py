@@ -78,6 +78,29 @@ class ConversationStore:
             )
             self._conn.commit()
 
+    def append_if_exists(self, conv_id: str, role: str, content: str) -> bool:
+        """仅当会话仍存在时追加；已删除则返回 False 且不重建会话。
+
+        检查与写入在同一把锁内完成，避免与 delete_conversation 竞态时
+        把已删会话复活（Codex PR #3 P2：异步结果晚到已删会话）。
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id FROM conversations WHERE id = ?", (conv_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            self._conn.execute(
+                "INSERT INTO messages (conversation_id, role, content, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (conv_id, role, content, _now()),
+            )
+            self._conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?", (_now(), conv_id)
+            )
+            self._conn.commit()
+            return True
+
     def history(self, conv_id: str, max_chars: int = 12000) -> list[dict]:
         """取最近的对话历史，总字符数不超过 max_chars（从最新往前保留）。"""
         with self._lock:

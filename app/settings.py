@@ -105,6 +105,17 @@ class Settings(BaseSettings):
     owner_ids: str = ""
     feishu_bot_open_id: str = ""
 
+    # Super-agent v3：双层 Router/Worker + 事件驱动 + 投机执行 + Watchdog
+    superagent_enabled: bool = True
+    router_simple_max_chars: int = 40  # 不超过此长度且无复杂标记的消息由 Router 直接回复
+    spill_inline_budget_chars: int = 500  # 超过此长度的内容 Spill 到存储，上下文只留摘要+引用
+    im_group_reply_max_chars: int = 300  # IM 群聊回复上限（约 100 词），0 = 不限制
+    speculative_enabled: bool = True  # 群聊主动模式下先后台生成草稿，达价值门槛才交付
+    speculative_min_score: float = 0.6  # 投机交付的触发分数门槛
+    watchdog_interval_seconds: float = 60.0  # Watchdog 巡检间隔
+    watchdog_stale_seconds: float = 600.0  # Worker 无进展超过此秒数判卡死
+    watchdog_max_failures: int = 3  # Worker 失败达到此次数告警
+
     @property
     def providers(self) -> list[ProviderConfig]:
         if self.providers_json.strip():
