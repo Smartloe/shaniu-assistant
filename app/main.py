@@ -843,77 +843,84 @@ def create_app(
         conv_id, state, canned, stored_text = _prepare(req)
 
         async def events() -> AsyncIterator[str]:
-            def sse(payload: dict) -> str:
-                return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            # 回合闸门与 _run_chat 同口径：流式回合落库前异步结果只排队，
+            # 避免 /chat/stream 带工具时结果抢在问题/回复之前进历史
+            # （Codex PR #3 P2）。
+            turn_gate.begin(conv_id)
+            try:
+                def sse(payload: dict) -> str:
+                    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
-            yield sse({"type": "meta", "conversation_id": conv_id})
-            if canned is not None:
-                store.append(conv_id, "user", stored_text)
-                store.append(conv_id, "assistant", canned)
-                yield sse({"type": "delta", "content": canned})
-                yield sse({"type": "done", "energy": state.energy, "mode": state.mode})
-                return
-            tools_used: list[str] = []
-            if req.use_tools and settings.tools_enabled and tools is not None:
-                # 带工具的请求走工具循环（与 /chat 一致），拿到完整回复后
-                # 再分片以 SSE delta 发出，避免流式路径绕过工具执行。
-                try:
-                    result = await llm.chat(
-                        _build_messages(conv_id, state, req.message),
-                        temperature=req.temperature
-                        if req.temperature is not None
-                        else settings.temperature,
-                        max_tokens=settings.max_tokens,
-                        model=req.model,
-                        tools=tools,
-                        tool_context={
-                            "conversation_id": conv_id,
-                            "scheduler": scheduler,
-                            "facts": facts,
-                            "principal": OWNER_PRINCIPAL,
-                            "event_bus": event_bus,
-                        },
-                    )
-                except LLMError as exc:
-                    logger.error("流式模型调用失败: %s", exc)
-                    yield sse({"type": "error", "detail": "模型服务暂时不可用，请稍后重试"})
+                yield sse({"type": "meta", "conversation_id": conv_id})
+                if canned is not None:
+                    store.append(conv_id, "user", stored_text)
+                    store.append(conv_id, "assistant", canned)
+                    yield sse({"type": "delta", "content": canned})
+                    yield sse({"type": "done", "energy": state.energy, "mode": state.mode})
                     return
-                reply = result.content
-                tools_used = result.tools_used
-                for start in range(0, len(reply), 24):
-                    yield sse({"type": "delta", "content": reply[start : start + 24]})
-            else:
-                collected: list[str] = []
-                try:
-                    async for delta in llm.stream_chat(
-                        _build_messages(conv_id, state, req.message),
-                        temperature=req.temperature
-                        if req.temperature is not None
-                        else settings.temperature,
-                        max_tokens=settings.max_tokens,
-                        model=req.model,
-                    ):
-                        collected.append(delta)
-                        yield sse({"type": "delta", "content": delta})
-                except LLMError as exc:
-                    logger.error("流式模型调用失败: %s", exc)
-                    yield sse({"type": "error", "detail": "模型服务暂时不可用，请稍后重试"})
-                    return
-                reply = "".join(collected)
-            alert = persona.consume_energy(state)
-            if alert:
-                reply += f"\n\n{alert}"
-                yield sse({"type": "delta", "content": f"\n\n{alert}"})
-            store.append(conv_id, "user", req.message)
-            store.append(conv_id, "assistant", reply)
-            yield sse(
-                {
-                    "type": "done",
-                    "energy": state.energy,
-                    "mode": state.mode,
-                    "tools_used": tools_used,
-                }
-            )
+                tools_used: list[str] = []
+                if req.use_tools and settings.tools_enabled and tools is not None:
+                    # 带工具的请求走工具循环（与 /chat 一致），拿到完整回复后
+                    # 再分片以 SSE delta 发出，避免流式路径绕过工具执行。
+                    try:
+                        result = await llm.chat(
+                            _build_messages(conv_id, state, req.message),
+                            temperature=req.temperature
+                            if req.temperature is not None
+                            else settings.temperature,
+                            max_tokens=settings.max_tokens,
+                            model=req.model,
+                            tools=tools,
+                            tool_context={
+                                "conversation_id": conv_id,
+                                "scheduler": scheduler,
+                                "facts": facts,
+                                "principal": OWNER_PRINCIPAL,
+                                "event_bus": event_bus,
+                            },
+                        )
+                    except LLMError as exc:
+                        logger.error("流式模型调用失败: %s", exc)
+                        yield sse({"type": "error", "detail": "模型服务暂时不可用，请稍后重试"})
+                        return
+                    reply = result.content
+                    tools_used = result.tools_used
+                    for start in range(0, len(reply), 24):
+                        yield sse({"type": "delta", "content": reply[start : start + 24]})
+                else:
+                    collected: list[str] = []
+                    try:
+                        async for delta in llm.stream_chat(
+                            _build_messages(conv_id, state, req.message),
+                            temperature=req.temperature
+                            if req.temperature is not None
+                            else settings.temperature,
+                            max_tokens=settings.max_tokens,
+                            model=req.model,
+                        ):
+                            collected.append(delta)
+                            yield sse({"type": "delta", "content": delta})
+                    except LLMError as exc:
+                        logger.error("流式模型调用失败: %s", exc)
+                        yield sse({"type": "error", "detail": "模型服务暂时不可用，请稍后重试"})
+                        return
+                    reply = "".join(collected)
+                alert = persona.consume_energy(state)
+                if alert:
+                    reply += f"\n\n{alert}"
+                    yield sse({"type": "delta", "content": f"\n\n{alert}"})
+                store.append(conv_id, "user", req.message)
+                store.append(conv_id, "assistant", reply)
+                yield sse(
+                    {
+                        "type": "done",
+                        "energy": state.energy,
+                        "mode": state.mode,
+                        "tools_used": tools_used,
+                    }
+                )
+            finally:
+                await turn_gate.end(conv_id)
 
         return StreamingResponse(events(), media_type="text/event-stream")
 

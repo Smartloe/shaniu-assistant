@@ -318,9 +318,43 @@ class AsyncToolRunner:
     """耗时工具的 start/stop 异步执行：start 立即返回 Started，
     完成后把结果以事件回投（context 里的 event_bus，若有），可中途 stop。"""
 
-    def __init__(self) -> None:
+    # 已完成任务的保留上限：结果需留一段时间供查询，但不能无限增长
+    # （Codex PR #3 P2）。超龄或超量时按完成时间从旧到新清理。
+    MAX_FINISHED_TASKS = 100
+    FINISHED_TTL_SECONDS = 3600.0
+
+    def __init__(
+        self,
+        max_finished_tasks: int = MAX_FINISHED_TASKS,
+        finished_ttl_seconds: float = FINISHED_TTL_SECONDS,
+    ) -> None:
         self.tasks: dict[str, AsyncTask] = {}
         self._handles: dict[str, asyncio.Task] = {}
+        self.max_finished_tasks = max(0, max_finished_tasks)
+        self.finished_ttl_seconds = max(0.0, finished_ttl_seconds)
+
+    def _prune_finished(self, now: float | None = None) -> None:
+        """清理已完成任务记录与句柄，保留最近完成的一批供查询。"""
+        now = time.time() if now is None else now
+        finished = [
+            record
+            for record in self.tasks.values()
+            if record.status != "running" and record.finished_at is not None
+        ]
+        finished.sort(key=lambda r: r.finished_at or 0.0)
+        expired = [
+            r for r in finished if now - (r.finished_at or now) > self.finished_ttl_seconds
+        ]
+        expired_ids = {r.task_id for r in expired}
+        remaining = [r for r in finished if r.task_id not in expired_ids]
+        overflow = remaining[: max(0, len(remaining) - self.max_finished_tasks)]
+        for record in expired + overflow:
+            self.tasks.pop(record.task_id, None)
+            self._handles.pop(record.task_id, None)
+        # 已结束任务的句柄不再需要保留（stop 靠记录状态判断）
+        for task_id, handle in list(self._handles.items()):
+            if handle.done():
+                self._handles.pop(task_id, None)
 
     async def start(
         self,
@@ -338,6 +372,7 @@ class AsyncToolRunner:
             principal=str(ctx.get("principal", "") or ""),
             is_group=bool(ctx.get("is_group", False)),
         )
+        self._prune_finished()
         self.tasks[task_id] = record
 
         async def _run() -> None:
@@ -352,6 +387,8 @@ class AsyncToolRunner:
                 record.result = f"工具 {tool_name} 执行失败：{exc}"
             finally:
                 record.finished_at = time.time()
+                self._handles.pop(task_id, None)
+                self._prune_finished()
             bus = (context or {}).get("event_bus")
             if bus is not None:
                 from app.events import Trigger
@@ -391,17 +428,19 @@ class AsyncToolRunner:
         return record
 
     def stop(self, task_id: str, context: dict | None = None) -> str:
+        self._prune_finished()
         handle = self._handles.get(task_id)
         record = self._owned(task_id, context)
-        if record is None or handle is None:
+        if record is None:
             return f"任务 {task_id} 不存在。"
-        if handle.done():
+        if record.status != "running" or handle is None or handle.done():
             return f"任务 {task_id} 已结束（状态：{record.status}）。"
         handle.cancel()
         record.status = "stopped"
         return f"已停止任务 {task_id}。"
 
     def result(self, task_id: str, context: dict | None = None) -> str:
+        self._prune_finished()
         record = self._owned(task_id, context)
         if record is None:
             return f"任务 {task_id} 不存在。"
@@ -534,8 +573,20 @@ def make_tool_result_handler(store, workers=None, deliver=None, gate: TurnGate |
                 else f"【后台{tool_name}完成】（无结果内容）"
             )
         async def _deliver_result() -> None:
+            # 会话已删除（运行中或排队期间被删）则整条丢弃：不重建会话、
+            # 不通知 Worker、不经渠道送达（Codex PR #3 P2）。
+            append_if_exists = getattr(store, "append_if_exists", None)
             try:
-                store.append(conv_id, "assistant", text)
+                if append_if_exists is not None:
+                    if not append_if_exists(conv_id, "assistant", text):
+                        logger.debug(
+                            "异步结果目标会话已删除，丢弃 %s: %s",
+                            conv_id,
+                            meta.get("task_id"),
+                        )
+                        return
+                else:
+                    store.append(conv_id, "assistant", text)
             except Exception as exc:
                 logger.warning("异步结果落库失败 %s: %s", conv_id, exc)
             if workers is not None:

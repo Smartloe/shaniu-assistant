@@ -565,6 +565,7 @@ def test_global_context_injected_into_routed_chat(tmp_path):
 
 def test_tool_result_routed_back_to_requester(tmp_path):
     store = ConversationStore(str(tmp_path / "c.db"))
+    store.ensure_conversation("conv-a")  # 真实管线在发起回合时已建档
     workers = WorkerManager(str(tmp_path / "c.db"))
     worker = workers.create("conv-a", "conv-a", "owner")
     delivered = []
@@ -702,6 +703,8 @@ def test_channel_boot_password_authenticates_without_leaking(tmp_path):
 
 def test_group_async_result_not_pushed_private_is(tmp_path):
     store = ConversationStore(str(tmp_path / "c.db"))
+    store.ensure_conversation("feishu:oc_group123")
+    store.ensure_conversation("feishu:ou_user456")
     delivered = []
 
     async def deliver(conv_id, text):
@@ -975,3 +978,166 @@ def test_speculative_group_reply_with_alert_within_cap(tmp_path):
         assert last["skipped"] is False
         assert len(last["response"]) <= cap
     assert "警报警报" in last["response"]
+
+
+# ---------------------------------------------------------------- Codex PR #3 第六/七轮 P2 回归
+
+
+def test_async_result_for_deleted_conversation_is_dropped(tmp_path):
+    """会话已删除时晚到的异步结果整条丢弃，不复活会话、不送达。"""
+    store = ConversationStore(str(tmp_path / "c.db"))
+    store.ensure_conversation("conv-del")
+    store.append("conv-del", "user", "帮我搜一下")
+    delivered = []
+
+    async def deliver(conv_id, text):
+        delivered.append((conv_id, text))
+
+    gate = TurnGate()
+    bus = EventBus()
+    bus.subscribe(make_tool_result_handler(store, deliver=deliver, gate=gate))
+    trigger = Trigger(
+        source="tool",
+        kind="tool_result",
+        text="迟到的搜索结果",
+        thread_id="conv-del",
+        meta={
+            "task_id": "task-del",
+            "tool_name": "web_search",
+            "status": "done",
+            "conversation_id": "conv-del",
+            "principal": "owner",
+        },
+    )
+
+    async def scenario():
+        gate.begin("conv-del")  # 回合进行中，结果先排队
+        await bus.publish(trigger)
+        assert store.delete_conversation("conv-del") is True  # 排队期间被删
+        await gate.end("conv-del")  # 刷出时应发现已删并丢弃
+        # 无闸门直达已删会话同样丢弃
+        await bus.publish(trigger)
+
+    run(scenario())
+    assert store.history("conv-del") == []
+    assert all(c["id"] != "conv-del" for c in store.list_conversations())
+    assert delivered == []
+    # append_if_exists 本身不重建
+    assert store.append_if_exists("conv-del", "assistant", "x") is False
+    assert all(c["id"] != "conv-del" for c in store.list_conversations())
+
+
+def test_watchdog_honors_max_failures_threshold(tmp_path):
+    """未达 max_failures 不报 repeated_failure；达到（或阈值为 1）才报。"""
+    workers = WorkerManager(str(tmp_path / "w.db"))
+    w = workers.create("t1", "c1")
+    w.status = "failed"
+    w.failures = 1
+    w.last_error = "第一次失败"
+    watchdog = Watchdog(str(tmp_path / "w.db"), workers, max_failures=3)
+    assert not any(f.kind == "repeated_failure" for f in watchdog.check_once())
+    w.failures = 3
+    assert any(f.kind == "repeated_failure" for f in watchdog.check_once())
+    # 阈值配为 1 时首次失败即告警
+    w.failures = 1
+    strict = Watchdog(str(tmp_path / "w2.db"), workers, max_failures=1)
+    assert any(f.kind == "repeated_failure" for f in strict.check_once())
+
+
+def test_async_runner_bounds_finished_task_retention():
+    """已完成任务记录有界保留：超量/超龄清理，近期结果仍可查。"""
+    registry = ToolRegistry()
+
+    async def quick(args):
+        return f"result-{args.get('n')}"
+
+    registry.register(
+        Tool(
+            name="quick",
+            description="快工具",
+            parameters={"type": "object", "properties": {}},
+            func=quick,
+        )
+    )
+    runner = AsyncToolRunner(max_finished_tasks=2, finished_ttl_seconds=3600)
+    ctx = {"conversation_id": "conv-a", "principal": "owner"}
+
+    async def scenario():
+        ids = []
+        for n in range(4):
+            started = await runner.start(registry, "quick", {"n": n}, ctx)
+            ids.append(started.split("task_id=")[1].split("（")[0])
+            await asyncio.sleep(0.02)  # 等该任务完成并触发清理
+        return ids
+
+    ids = run(scenario())
+    assert len(runner.tasks) <= 2
+    assert runner._handles == {}
+    assert "不存在" in runner.result(ids[0], ctx)  # 最旧的已被清理
+    assert runner.result(ids[-1], ctx) == "result-3"  # 最近的仍可查
+    # stop 已结束任务仍给出状态而非“不存在”
+    assert "已结束" in runner.stop(ids[-1], ctx)
+
+    # 超龄清理
+    expiring = AsyncToolRunner(max_finished_tasks=10, finished_ttl_seconds=0.01)
+
+    async def scenario2():
+        started = await expiring.start(registry, "quick", {"n": 9}, ctx)
+        task_id = started.split("task_id=")[1].split("（")[0]
+        await asyncio.sleep(0.03)
+        return task_id
+
+    task_id = run(scenario2())
+    assert "不存在" in expiring.result(task_id, ctx)
+
+
+def test_stream_turn_gates_async_results(tmp_path):
+    """流式回合（带工具）落库前异步结果排队，历史顺序为 问题→回复→结果。"""
+    settings = Settings(
+        openai_api_key="test-key",
+        boot_password="test-boot-pw",
+        db_path=str(tmp_path / "api.db"),
+        _env_file=None,
+    )
+    store = ConversationStore(settings.db_path)
+    holder = {}
+
+    class PublishingLLM(StubLLM):
+        async def chat(self, messages, **kwargs):
+            # 模拟工具循环中异步搜索先完成、结果事件已回投
+            bus = holder["app"].state.event_bus
+            await bus.publish(
+                Trigger(
+                    source="tool",
+                    kind="tool_result",
+                    text="流式搜索结果",
+                    thread_id="conv-stream",
+                    meta={
+                        "task_id": "task-stream",
+                        "tool_name": "web_search",
+                        "status": "done",
+                        "conversation_id": "conv-stream",
+                        "principal": "owner",
+                    },
+                )
+            )
+            # 回合未落库，结果不得抢先进入历史
+            assert store.history("conv-stream") == []
+            return ChatResult(
+                content="好的，后台搜索中。", model="stub", provider="stub", tokens_used=7
+            )
+
+    app = create_app(settings, PublishingLLM(), store)
+    holder["app"] = app
+    client = TestClient(app)
+    r_boot = client.post("/session/conv-stream/boot", json={"password": "test-boot-pw"})
+    assert r_boot.json()["booted"] is True
+    r = client.post(
+        "/chat/stream",
+        json={"message": "帮我搜一下", "conversation_id": "conv-stream"},
+    )
+    assert r.status_code == 200 and '"done"' in r.text
+    history = store.history("conv-stream")
+    assert [m["role"] for m in history] == ["user", "assistant", "assistant"]
+    assert history[0]["content"] == "帮我搜一下"
+    assert "流式搜索结果" in history[-1]["content"]

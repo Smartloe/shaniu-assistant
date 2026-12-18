@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.worker import FAILED, RUNNING, WorkerManager
+from app.worker import RUNNING, WorkerManager
 
 logger = logging.getLogger(__name__)
 
@@ -117,21 +117,16 @@ class Watchdog:
                         created_at=now,
                     )
                 )
-            if worker.failures >= self.max_failures:
+            # 只按配置阈值告警：未达 max_failures 的单次失败不报
+            # repeated_failure，否则阈值形同虚设（Codex PR #3 P2）。
+            # max_failures<=1 时首次失败即达阈值，仍会告警。
+            if worker.failures >= max(1, self.max_failures):
                 findings.append(
                     Finding(
                         kind="repeated_failure",
                         target=worker.id,
-                        detail=f"Worker 已失败 {worker.failures} 次，最近错误：{worker.last_error}",
-                        created_at=now,
-                    )
-                )
-            elif worker.status == FAILED and worker.failures >= 1:
-                findings.append(
-                    Finding(
-                        kind="repeated_failure",
-                        target=worker.id,
-                        detail=f"Worker 处于失败状态：{worker.last_error}",
+                        detail=f"Worker 已失败 {worker.failures} 次"
+                        f"（阈值 {self.max_failures}），最近错误：{worker.last_error}",
                         created_at=now,
                     )
                 )
