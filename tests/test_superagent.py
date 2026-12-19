@@ -1254,3 +1254,47 @@ def test_watchdog_refreshed_finding_ordered_by_refresh_time(tmp_path):
     assert store.add(Finding("stale_worker", "w4", "卡死", base + 40))
     rows = store.recent(100)
     assert [r["target"] for r in rows] == ["w4", "w1", "w3"]
+
+
+def test_watchdog_legacy_overflow_trimmed_on_init_and_dedupe(tmp_path):
+    """旧库 findings 已超上限：初始化与去重刷新路径都须修剪到上限。"""
+    import sqlite3
+
+    db = str(tmp_path / "w.db")
+    base = time.time()
+    # 模拟封顶前的旧库：无 dedupe_key 列，存量 10 条 > 上限 3
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE watchdog_findings ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " kind TEXT NOT NULL, target TEXT NOT NULL,"
+        " detail TEXT NOT NULL, created_at REAL NOT NULL)"
+    )
+    for n in range(10):
+        conn.execute(
+            "INSERT INTO watchdog_findings (kind, target, detail, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            ("stale_worker", f"w{n}", "卡死", base + n * 10),
+        )
+    conn.commit()
+    conn.close()
+
+    # 初始化即修剪：只保留刷新时间最近的 3 条
+    store = WatchdogStore(db, max_findings=3, dedupe_window_seconds=3600)
+    rows = store.recent(100)
+    assert [r["target"] for r in rows] == ["w9", "w8", "w7"]
+
+    # 人为再塞回超上限存量，随后仅走去重刷新（不新增行）也须修剪
+    conn = sqlite3.connect(db)
+    for n in range(5):
+        conn.execute(
+            "INSERT INTO watchdog_findings"
+            " (kind, target, detail, created_at, dedupe_key)"
+            " VALUES (?, ?, ?, ?, '')",
+            ("stale_worker", f"old{n}", "卡死", base - 1000 + n),
+        )
+    conn.commit()
+    conn.close()
+    assert not store.add(Finding("stale_worker", "w9", "仍卡死", base + 100))
+    rows = store.recent(100)
+    assert [r["target"] for r in rows] == ["w9", "w8", "w7"]

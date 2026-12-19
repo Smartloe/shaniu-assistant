@@ -89,6 +89,21 @@ class WatchdogStore:
                     "ALTER TABLE watchdog_findings"
                     " ADD COLUMN dedupe_key TEXT NOT NULL DEFAULT ''"
                 )
+            # 升级遗留的超上限存量（如封顶前旧库）初始化即修剪，
+            # 不能等新行插入才收敛（Codex PR #4 P2）
+            self._prune_locked()
+
+    def _prune_locked(self) -> None:
+        """按刷新时间只保留最近 max_findings 条（调用方须持锁）。
+
+        持续去重刷新的活跃行 created_at 最新，不会被误删。
+        """
+        self._conn.execute(
+            "DELETE FROM watchdog_findings WHERE id NOT IN"
+            " (SELECT id FROM watchdog_findings"
+            "  ORDER BY created_at DESC, id DESC LIMIT ?)",
+            (self.max_findings,),
+        )
 
     def add(self, finding: Finding) -> bool:
         """写入 finding；同 (kind, target, dedupe_key) 在去重窗口内则刷新已有行。
@@ -112,6 +127,9 @@ class WatchdogStore:
                     " created_at = MAX(created_at, ?) WHERE id = ?",
                     (finding.detail, finding.created_at, row[0]),
                 )
+                # 去重路径同样修剪：旧库超上限时若只刷新不修剪，
+                # 持续刷新会让总量永远停在上限之上（Codex PR #4 P2）
+                self._prune_locked()
                 return False
             self._conn.execute(
                 "INSERT INTO watchdog_findings"
@@ -125,14 +143,8 @@ class WatchdogStore:
                     finding.dedupe_key,
                 ),
             )
-            # 历史封顶：按刷新时间只保留最近 max_findings 条，修剪最旧记录；
-            # 持续去重刷新的活跃行 created_at 最新，不会被误删
-            self._conn.execute(
-                "DELETE FROM watchdog_findings WHERE id NOT IN"
-                " (SELECT id FROM watchdog_findings"
-                "  ORDER BY created_at DESC, id DESC LIMIT ?)",
-                (self.max_findings,),
-            )
+            # 历史封顶：修剪最旧记录
+            self._prune_locked()
             return True
 
     def recent(self, limit: int = 20) -> list[dict]:
