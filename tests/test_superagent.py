@@ -22,7 +22,7 @@ from app.tools import (
     make_read_spill_tool,
     make_tool_result_handler,
 )
-from app.watchdog import Watchdog
+from app.watchdog import Finding, Watchdog, WatchdogStore
 from app.worker import WorkerManager
 
 
@@ -1216,3 +1216,41 @@ def test_turn_gate_held_while_draining():
         assert not gate.defer("conv-drain", second)
 
     run(scenario())
+
+
+def test_watchdog_distinct_infra_findings_not_deduped(tmp_path):
+    """多个独立 infra 问题不得互相覆盖：同问题去重、不同问题各留一条。"""
+    workers = WorkerManager(str(tmp_path / "w.db"))
+    problems = ["模型服务商 a 当前不可用", "模型服务商 b 当前不可用", "数据库不可达：locked"]
+    watchdog = Watchdog(
+        str(tmp_path / "w.db"),
+        workers,
+        infra_check=lambda: list(problems),
+        dedupe_window_seconds=3600,
+    )
+    base = time.time()
+    watchdog.check_once(now=base)
+    # 窗口内重复巡检：同一批问题只刷新，不新增、不互相覆盖
+    watchdog.check_once(now=base + 60)
+    rows = [r for r in watchdog.store.recent(100) if r["kind"] == "infra"]
+    assert sorted(r["detail"] for r in rows) == sorted(problems)
+    assert all(r["created_at"] == base + 60 for r in rows)
+
+
+def test_watchdog_refreshed_finding_ordered_by_refresh_time(tmp_path):
+    """去重刷新后按刷新时间排序与修剪：活跃行不沉底、不被当最旧误删。"""
+    store = WatchdogStore(
+        str(tmp_path / "w.db"), max_findings=3, dedupe_window_seconds=3600
+    )
+    base = time.time()
+    assert store.add(Finding("stale_worker", "w1", "卡死", base))
+    assert store.add(Finding("stale_worker", "w2", "卡死", base + 10))
+    assert store.add(Finding("stale_worker", "w3", "卡死", base + 20))
+    # w1 持续被刷新（去重），刷新时间最新，应排到最前
+    assert not store.add(Finding("stale_worker", "w1", "仍卡死", base + 30))
+    rows = store.recent(100)
+    assert [r["target"] for r in rows] == ["w1", "w3", "w2"]
+    # 新增 w4 触发封顶修剪：按刷新时间淘汰最旧的 w2，而非插入最早的 w1
+    assert store.add(Finding("stale_worker", "w4", "卡死", base + 40))
+    rows = store.recent(100)
+    assert [r["target"] for r in rows] == ["w4", "w1", "w3"]
