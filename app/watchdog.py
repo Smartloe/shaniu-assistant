@@ -27,6 +27,10 @@ class Finding:
     target: str
     detail: str
     created_at: float
+    # 去重判别键：同一 (kind, target) 下区分相互独立的问题（如多个
+    # infra 问题同为 kind=infra/target=system）。为空时只按
+    # (kind, target) 去重（stale_worker/repeated_failure 的既有口径）。
+    dedupe_key: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -38,9 +42,28 @@ class Finding:
 
 
 class WatchdogStore:
-    def __init__(self, db_path: str) -> None:
+    """findings 落库：同类持续问题去重刷新，历史总量有界（Codex PR #3 P2）。
+
+    周期巡检对同一持续问题（如 Worker 长时间卡死）每轮都会产生 finding；
+    若每轮都插入新行，SQLite 会无界增长。故同一 (kind, target, dedupe_key)
+    在去重窗口内只刷新已有行的 detail/created_at，不新增行；窗口外再次
+    出现视为新事件插入。dedupe_key 区分同 (kind, target) 下相互独立的
+    问题（如多个 infra 问题），避免互相覆盖（Codex PR #4 P2）。同时保留
+    行数封顶，超限按刷新时间（created_at）修剪最旧记录，持续刷新的
+    活跃 finding 不会被当作最旧行误删（Codex PR #4 P2）。
+    """
+
+    def __init__(
+        self,
+        db_path: str,
+        *,
+        max_findings: int = 500,
+        dedupe_window_seconds: float = 3600.0,
+    ) -> None:
         path = Path(db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_findings = max(1, max_findings)
+        self.dedupe_window_seconds = max(0.0, dedupe_window_seconds)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._lock = threading.Lock()
         with self._lock, self._conn:
@@ -51,24 +74,84 @@ class WatchdogStore:
                     kind TEXT NOT NULL,
                     target TEXT NOT NULL,
                     detail TEXT NOT NULL,
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    dedupe_key TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            # 旧库迁移：补 dedupe_key 列（存量行默认 ''，口径不变）
+            columns = {
+                row[1]
+                for row in self._conn.execute("PRAGMA table_info(watchdog_findings)")
+            }
+            if "dedupe_key" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE watchdog_findings"
+                    " ADD COLUMN dedupe_key TEXT NOT NULL DEFAULT ''"
+                )
+            # 升级遗留的超上限存量（如封顶前旧库）初始化即修剪，
+            # 不能等新行插入才收敛（Codex PR #4 P2）
+            self._prune_locked()
 
-    def add(self, finding: Finding) -> None:
+    def _prune_locked(self) -> None:
+        """按刷新时间只保留最近 max_findings 条（调用方须持锁）。
+
+        持续去重刷新的活跃行 created_at 最新，不会被误删。
+        """
+        self._conn.execute(
+            "DELETE FROM watchdog_findings WHERE id NOT IN"
+            " (SELECT id FROM watchdog_findings"
+            "  ORDER BY created_at DESC, id DESC LIMIT ?)",
+            (self.max_findings,),
+        )
+
+    def add(self, finding: Finding) -> bool:
+        """写入 finding；同 (kind, target, dedupe_key) 在去重窗口内则刷新已有行。
+
+        返回 True 表示新增行，False 表示去重刷新（未新增）。
+        """
         with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT id, created_at FROM watchdog_findings"
+                " WHERE kind = ? AND target = ? AND dedupe_key = ?"
+                " ORDER BY created_at DESC, id DESC LIMIT 1",
+                (finding.kind, finding.target, finding.dedupe_key),
+            ).fetchone()
+            if (
+                row is not None
+                and finding.created_at - row[1] <= self.dedupe_window_seconds
+            ):
+                # 刷新时间只前进不后退，避免乱序到达把活跃行打回旧位置
+                self._conn.execute(
+                    "UPDATE watchdog_findings SET detail = ?,"
+                    " created_at = MAX(created_at, ?) WHERE id = ?",
+                    (finding.detail, finding.created_at, row[0]),
+                )
+                # 去重路径同样修剪：旧库超上限时若只刷新不修剪，
+                # 持续刷新会让总量永远停在上限之上（Codex PR #4 P2）
+                self._prune_locked()
+                return False
             self._conn.execute(
-                "INSERT INTO watchdog_findings (kind, target, detail, created_at)"
-                " VALUES (?, ?, ?, ?)",
-                (finding.kind, finding.target, finding.detail, finding.created_at),
+                "INSERT INTO watchdog_findings"
+                " (kind, target, detail, created_at, dedupe_key)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (
+                    finding.kind,
+                    finding.target,
+                    finding.detail,
+                    finding.created_at,
+                    finding.dedupe_key,
+                ),
             )
+            # 历史封顶：修剪最旧记录
+            self._prune_locked()
+            return True
 
     def recent(self, limit: int = 20) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT kind, target, detail, created_at FROM watchdog_findings"
-                " ORDER BY id DESC LIMIT ?",
+                " ORDER BY created_at DESC, id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [{"kind": r[0], "target": r[1], "detail": r[2], "created_at": r[3]} for r in rows]
@@ -88,8 +171,14 @@ class Watchdog:
         max_failures: int = 3,
         interval_seconds: float = 60.0,
         infra_check: Callable[[], list[str]] | None = None,
+        max_findings: int = 500,
+        dedupe_window_seconds: float = 3600.0,
     ) -> None:
-        self.store = WatchdogStore(db_path)
+        self.store = WatchdogStore(
+            db_path,
+            max_findings=max_findings,
+            dedupe_window_seconds=dedupe_window_seconds,
+        )
         self.workers = workers
         self.stale_seconds = stale_seconds
         self.max_failures = max_failures
@@ -133,8 +222,16 @@ class Watchdog:
         if self.infra_check is not None:
             try:
                 for problem in self.infra_check():
+                    # 多个 infra 问题同为 kind=infra/target=system，须以问题
+                    # 本身作 dedupe_key 区分，否则互相覆盖只剩最后一个
                     findings.append(
-                        Finding(kind="infra", target="system", detail=problem, created_at=now)
+                        Finding(
+                            kind="infra",
+                            target="system",
+                            detail=problem,
+                            created_at=now,
+                            dedupe_key=problem,
+                        )
                     )
             except Exception as exc:
                 findings.append(
@@ -143,11 +240,15 @@ class Watchdog:
                         target="system",
                         detail=f"基础设施检查异常：{exc}",
                         created_at=now,
+                        dedupe_key=f"infra_check_error:{type(exc).__name__}",
                     )
                 )
         for finding in findings:
-            self.store.add(finding)
-            logger.warning("Watchdog 发现 %s %s: %s", finding.kind, finding.target, finding.detail)
+            # 去重刷新（持续问题）不重复刷警告日志，只报新事件
+            if self.store.add(finding):
+                logger.warning(
+                    "Watchdog 发现 %s %s: %s", finding.kind, finding.target, finding.detail
+                )
         return findings
 
     async def _loop(self) -> None:

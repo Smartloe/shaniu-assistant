@@ -22,7 +22,7 @@ from app.tools import (
     make_read_spill_tool,
     make_tool_result_handler,
 )
-from app.watchdog import Watchdog
+from app.watchdog import Finding, Watchdog, WatchdogStore
 from app.worker import WorkerManager
 
 
@@ -1141,3 +1141,160 @@ def test_stream_turn_gates_async_results(tmp_path):
     assert [m["role"] for m in history] == ["user", "assistant", "assistant"]
     assert history[0]["content"] == "帮我搜一下"
     assert "流式搜索结果" in history[-1]["content"]
+
+
+# ---------------------------------------------------------------- v3 收尾小修回归
+
+
+def test_watchdog_findings_bounded_and_deduped(tmp_path):
+    """持续问题不无限插入 finding：窗口内去重刷新，总量封顶修剪。"""
+    workers = WorkerManager(str(tmp_path / "w.db"))
+    w = workers.create("t1", "c1")
+    w.status = "running"
+    base = time.time()
+    w.last_progress_at = base - 3600
+    watchdog = Watchdog(
+        str(tmp_path / "w.db"),
+        workers,
+        stale_seconds=600,
+        max_findings=5,
+        dedupe_window_seconds=3600,
+    )
+    # 周期巡检同一持续卡死问题：每轮都报，但落库只保留一条并刷新
+    for i in range(10):
+        findings = watchdog.check_once(now=base + i * 60)
+        assert any(f.kind == "stale_worker" for f in findings)
+    rows = watchdog.store.recent(100)
+    assert len([r for r in rows if r["kind"] == "stale_worker"]) == 1
+    # 去重窗口外再次出现视为新事件
+    watchdog.check_once(now=base + 7200)
+    rows = watchdog.store.recent(100)
+    assert len([r for r in rows if r["kind"] == "stale_worker"]) == 2
+    # 不同目标持续产生新 finding 时总量封顶，只保留最近 max_findings 条
+    for n in range(10):
+        other = workers.create(f"t{n + 2}", f"c{n + 2}")
+        other.status = "running"
+        other.last_progress_at = base - 3600
+        watchdog.check_once(now=base + 7300 + n)
+    assert len(watchdog.store.recent(100)) <= 5
+
+
+def test_turn_gate_held_while_draining():
+    """排空期间闸门保持关闭：新结果继续排队，新回合等排空后才开始。"""
+    gate = TurnGate()
+    order: list[str] = []
+    release = asyncio.Event()
+
+    async def first() -> None:
+        await release.wait()  # 模拟渠道送达 await 网络 I/O
+        order.append("first")
+
+    async def second() -> None:
+        order.append("second")
+
+    async def third() -> None:
+        order.append("third")
+
+    async def scenario() -> None:
+        gate.begin("conv-drain")
+        assert gate.defer("conv-drain", first)
+        assert gate.defer("conv-drain", second)
+        drain = asyncio.create_task(gate.end("conv-drain"))
+        await asyncio.sleep(0.02)  # 排空已开始，卡在 first 的送达上
+        # 排空期间到达的结果不得插队立即执行，只能排队
+        assert gate.defer("conv-drain", third)
+        # 新回合须等排空完成
+        waiter = asyncio.create_task(gate.wait_idle("conv-drain"))
+        await asyncio.sleep(0.02)
+        assert not waiter.done()
+        assert order == []
+        release.set()
+        await drain
+        await waiter
+        # 全部按到达顺序送达后闸门才放行
+        assert order == ["first", "second", "third"]
+        assert not gate.defer("conv-drain", second)
+
+    run(scenario())
+
+
+def test_watchdog_distinct_infra_findings_not_deduped(tmp_path):
+    """多个独立 infra 问题不得互相覆盖：同问题去重、不同问题各留一条。"""
+    workers = WorkerManager(str(tmp_path / "w.db"))
+    problems = ["模型服务商 a 当前不可用", "模型服务商 b 当前不可用", "数据库不可达：locked"]
+    watchdog = Watchdog(
+        str(tmp_path / "w.db"),
+        workers,
+        infra_check=lambda: list(problems),
+        dedupe_window_seconds=3600,
+    )
+    base = time.time()
+    watchdog.check_once(now=base)
+    # 窗口内重复巡检：同一批问题只刷新，不新增、不互相覆盖
+    watchdog.check_once(now=base + 60)
+    rows = [r for r in watchdog.store.recent(100) if r["kind"] == "infra"]
+    assert sorted(r["detail"] for r in rows) == sorted(problems)
+    assert all(r["created_at"] == base + 60 for r in rows)
+
+
+def test_watchdog_refreshed_finding_ordered_by_refresh_time(tmp_path):
+    """去重刷新后按刷新时间排序与修剪：活跃行不沉底、不被当最旧误删。"""
+    store = WatchdogStore(
+        str(tmp_path / "w.db"), max_findings=3, dedupe_window_seconds=3600
+    )
+    base = time.time()
+    assert store.add(Finding("stale_worker", "w1", "卡死", base))
+    assert store.add(Finding("stale_worker", "w2", "卡死", base + 10))
+    assert store.add(Finding("stale_worker", "w3", "卡死", base + 20))
+    # w1 持续被刷新（去重），刷新时间最新，应排到最前
+    assert not store.add(Finding("stale_worker", "w1", "仍卡死", base + 30))
+    rows = store.recent(100)
+    assert [r["target"] for r in rows] == ["w1", "w3", "w2"]
+    # 新增 w4 触发封顶修剪：按刷新时间淘汰最旧的 w2，而非插入最早的 w1
+    assert store.add(Finding("stale_worker", "w4", "卡死", base + 40))
+    rows = store.recent(100)
+    assert [r["target"] for r in rows] == ["w4", "w1", "w3"]
+
+
+def test_watchdog_legacy_overflow_trimmed_on_init_and_dedupe(tmp_path):
+    """旧库 findings 已超上限：初始化与去重刷新路径都须修剪到上限。"""
+    import sqlite3
+
+    db = str(tmp_path / "w.db")
+    base = time.time()
+    # 模拟封顶前的旧库：无 dedupe_key 列，存量 10 条 > 上限 3
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE watchdog_findings ("
+        " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " kind TEXT NOT NULL, target TEXT NOT NULL,"
+        " detail TEXT NOT NULL, created_at REAL NOT NULL)"
+    )
+    for n in range(10):
+        conn.execute(
+            "INSERT INTO watchdog_findings (kind, target, detail, created_at)"
+            " VALUES (?, ?, ?, ?)",
+            ("stale_worker", f"w{n}", "卡死", base + n * 10),
+        )
+    conn.commit()
+    conn.close()
+
+    # 初始化即修剪：只保留刷新时间最近的 3 条
+    store = WatchdogStore(db, max_findings=3, dedupe_window_seconds=3600)
+    rows = store.recent(100)
+    assert [r["target"] for r in rows] == ["w9", "w8", "w7"]
+
+    # 人为再塞回超上限存量，随后仅走去重刷新（不新增行）也须修剪
+    conn = sqlite3.connect(db)
+    for n in range(5):
+        conn.execute(
+            "INSERT INTO watchdog_findings"
+            " (kind, target, detail, created_at, dedupe_key)"
+            " VALUES (?, ?, ?, ?, '')",
+            ("stale_worker", f"old{n}", "卡死", base - 1000 + n),
+        )
+    conn.commit()
+    conn.close()
+    assert not store.add(Finding("stale_worker", "w9", "仍卡死", base + 100))
+    rows = store.recent(100)
+    assert [r["target"] for r in rows] == ["w9", "w8", "w7"]

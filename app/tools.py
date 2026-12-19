@@ -509,14 +509,29 @@ class TurnGate:
     历史按插入 ID 排序，后续请求会先看到结果、后看到它回答的问题
     （模型调用失败时甚至只有结果没有问题）。回合进行中到达的异步结果
     先排队，回合落库结束（end）后按到达顺序依次追加。
+
+    排空期间闸门保持关闭（Codex PR #3 P2）：逐条送达要 await 渠道网络
+    I/O，若此时放行新回合，新回合组装 prompt 时看不到尚未送达的后续
+    结果，落库顺序也会与结果交错。故排空全程 defer 仍排队，新回合须
+    先 await wait_idle 等排空完成再 begin。
     """
 
     def __init__(self) -> None:
         self._active: dict[str, int] = {}
         self._pending: dict[str, list] = {}
+        self._draining: set[str] = set()
+        self._drain_done: dict[str, asyncio.Event] = {}
 
     def begin(self, conversation_id: str) -> None:
         self._active[conversation_id] = self._active.get(conversation_id, 0) + 1
+
+    async def wait_idle(self, conversation_id: str) -> None:
+        """等该会话排空完成（无排空则立即返回），新回合 begin 前调用。"""
+        while conversation_id in self._draining:
+            event = self._drain_done.get(conversation_id)
+            if event is None:
+                break
+            await event.wait()
 
     async def end(self, conversation_id: str) -> None:
         remaining = self._active.get(conversation_id, 0) - 1
@@ -524,18 +539,33 @@ class TurnGate:
             self._active[conversation_id] = remaining
             return
         self._active.pop(conversation_id, None)
-        # 依次刷出排队的结果；刷出过程中新排队的（嵌套回合）一并处理
-        while self._pending.get(conversation_id) and not self._active.get(conversation_id):
-            pending = self._pending.pop(conversation_id)
-            for fn in pending:
-                try:
-                    await fn()
-                except Exception as exc:
-                    logger.warning("排队异步结果追加失败 %s: %s", conversation_id, exc)
+        if conversation_id in self._draining:
+            # 已有排空在进行（其间开始的回合先结束）：排队结果由
+            # 正在排空的循环按到达顺序一并刷出，不并发排空。
+            return
+        self._draining.add(conversation_id)
+        done = asyncio.Event()
+        self._drain_done[conversation_id] = done
+        try:
+            # 依次刷出排队的结果；排空期间新到达的一并按序处理，
+            # 闸门全程保持关闭，defer 不会放行插队。
+            while self._pending.get(conversation_id):
+                pending = self._pending.pop(conversation_id)
+                for fn in pending:
+                    try:
+                        await fn()
+                    except Exception as exc:
+                        logger.warning(
+                            "排队异步结果追加失败 %s: %s", conversation_id, exc
+                        )
+        finally:
+            self._draining.discard(conversation_id)
+            self._drain_done.pop(conversation_id, None)
+            done.set()
 
     def defer(self, conversation_id: str, fn) -> bool:
-        """回合进行中则排队并返回 True；否则返回 False，调用方立即执行。"""
-        if self._active.get(conversation_id, 0) > 0:
+        """回合进行中或排空期间则排队并返回 True；否则返回 False。"""
+        if self._active.get(conversation_id, 0) > 0 or conversation_id in self._draining:
             self._pending.setdefault(conversation_id, []).append(fn)
             return True
         return False
